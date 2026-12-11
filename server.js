@@ -55,10 +55,14 @@ const cleanAv = a => { a = a || {}; return { g: int(a.g, 0, 1), sk: int(a.sk, 0,
 const shuffle = a => { a = a.slice(); for (let i = a.length - 1; i > 0; i--) { const j = crypto.randomInt(i + 1); [a[i], a[j]] = [a[j], a[i]]; } return a; };
 
 /* ---- duel: server yang pegang kunci jawaban dan skor ---- */
-function startDuel(a, b, mode) {
-  const d = { p: [a, b], list: shuffle(SOAL[mode]).slice(0, ROUNDS), i: -1, score: [0, 0], timer: null };
+// Bank soal per level (2026-12-11): SOAL[mode] = {all:[...],5:[...],...,1:[...]}.
+// lv 0 / tidak dikenal = campuran semua level. Format lama (array) tetap diterima.
+function bank(mode, lv) { const b = SOAL[mode]; if (Array.isArray(b)) return b; return (lv && Array.isArray(b[lv]) && b[lv].length) ? b[lv] : b.all; }
+const lvOf = v => [1, 2, 3, 4, 5].includes(v) ? v : 0;
+function startDuel(a, b, mode, lv) {
+  const d = { p: [a, b], list: shuffle(bank(mode, lv)).slice(0, ROUNDS), i: -1, score: [0, 0], timer: null };
   a.duel = b.duel = d;
-  d.p.forEach((p, k) => send(p, { t: 'start', mode, opp: d.p[1 - k].name }));
+  d.p.forEach((p, k) => send(p, { t: 'start', mode, lv: lv || 0, opp: d.p[1 - k].name }));
   d.timer = setTimeout(() => next(d), PAUSE);
 }
 function next(d) {
@@ -112,11 +116,11 @@ function gLeave(p) {
   }
   gCast(); if (!lobby.mem.includes(p)) gCast(p);
 }
-function gStart(p, mode, coop) {
+function gStart(p, mode, coop, lv) {
   if (lobby.host !== p || lobby.run || lobby.mem.length < 2 || !Object.prototype.hasOwnProperty.call(SOAL, mode)) return;
   if (coop) { const low = lobby.mem.filter(q => q.hp === 0).map(q => q.name); if (low.length) return send(p, { t: 'gz', why: low.join(', ') + ' kehabisan HP. Berendam di Onsen dulu.' }); }
-  const pl = lobby.mem.slice(), co = coop ? 1 : 0, r = lobby.run = { pl, co, oMax: pl.length * 3, oHp: pl.length * 3, hp: 3, list: shuffle(SOAL[mode]).slice(0, co ? 7 : ROUNDS), i: -1, score: pl.map(() => 0), gone: new Set(), timer: null };
-  pl.forEach(q => send(q, { t: 'gb', mode, names: pl.map(x => x.name), co, oMax: r.oMax, hp: r.hp }));
+  const pl = lobby.mem.slice(), co = coop ? 1 : 0, r = lobby.run = { pl, co, oMax: pl.length * 3, oHp: pl.length * 3, hp: 3, list: shuffle(bank(mode, lv)).slice(0, co ? 7 : ROUNDS), i: -1, score: pl.map(() => 0), gone: new Set(), timer: null };
+  pl.forEach(q => send(q, { t: 'gb', mode, lv: lv || 0, names: pl.map(x => x.name), co, oMax: r.oMax, hp: r.hp }));
   gCast(); r.timer = setTimeout(gNext, PAUSE);
 }
 function gNext() {
@@ -178,15 +182,15 @@ function handle(p, m) {
     if (!q || q === p || !q.ready || !Object.prototype.hasOwnProperty.call(SOAL, m.mode)) return send(p, { t: 'no', why: 'Pemain tidak tersedia.' });
     if (p.duel || q.duel || p.g || q.g) return send(p, { t: 'no', why: q.name + ' sedang duel.' });
     if (Date.now() - p.invited < 3000) return send(p, { t: 'no', why: 'Tunggu sebentar sebelum mengajak lagi.' });
-    p.invited = Date.now(); p.offer = { to: q.id, mode: m.mode, until: Date.now() + 20000 };
-    send(q, { t: 'invite', from: p.id, name: p.name, mode: m.mode });
+    p.invited = Date.now(); p.offer = { to: q.id, mode: m.mode, lv: lvOf(m.lv), until: Date.now() + 20000 };
+    send(q, { t: 'invite', from: p.id, name: p.name, mode: m.mode, lv: p.offer.lv });
   } else if (m.t === 'reply') {
     const a = players.get(m.from);
     if (!a || !a.offer || a.offer.to !== p.id || a.offer.until < Date.now()) return send(p, { t: 'no', why: 'Ajakan sudah tidak berlaku.' });
-    const { mode } = a.offer; a.offer = null;
+    const { mode, lv } = a.offer; a.offer = null;
     if (!m.ok) return send(a, { t: 'no', why: p.name + ' menolak ajakanmu.' });
     if (a.duel || p.duel || a.g || p.g) return send(p, { t: 'no', why: 'Salah satu pemain sedang duel.' });
-    startDuel(a, p, mode);
+    startDuel(a, p, mode, lv);
   } else if (m.t === 'answer') answer(p, m.i, m.c);
   else if (m.t === 'house') {
     const f = v => Math.max(0, Math.min(1, Number(v) || 0));
@@ -232,7 +236,7 @@ function handle(p, m) {
   }
   else if (m.t === 'hp') p.hp = m.v === undefined ? 100 : int(m.v, 0, 100);
   else if (m.t === 'gx') gLeave(p);
-  else if (m.t === 'gs') gStart(p, m.mode, m.co);
+  else if (m.t === 'gs') gStart(p, m.mode, m.co, lvOf(m.lv));
   else if (m.t === 'gv') gAnswer(p, m.i, m.c);
   else if (m.t === 'quit') abort(p);
 }
@@ -302,7 +306,7 @@ const GHOST_OFF = process.env.GHOST_MS === '0', GHOST_TIME = +process.env.GHOST_
 function ghost() {
   const ps = [...players.values()].filter(p => p.ready && !p.sock.destroyed);
   if (ps.length) {
-    const id = String(Date.now()), pool = SOAL[KINDS[crypto.randomInt(KINDS.length)]], q = pool[crypto.randomInt(pool.length)];
+    const id = String(Date.now()), pool = bank(KINDS[crypto.randomInt(KINDS.length)], 0), q = pool[crypto.randomInt(pool.length)];
     ps.forEach(p => { const o = shuffle(q.o); p.gh = { id, o, ans: q.o[0], until: Date.now() + GHOST_TIME, done: false }; send(p, { t: 'ghost', id, ms: GHOST_TIME, q: q.q, o }); });
     setTimeout(() => ps.forEach(p => { if (p.gh && p.gh.id === id && !p.gh.done) { p.gh.done = true; send(p, { t: 'ghostR', ok: 0, ans: p.gh.ans }); } }), GHOST_TIME + 1500);
   }
