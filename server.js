@@ -63,8 +63,44 @@ function aiHandler(req, res) {
   });
 }
 
+/* ---- Suara AI Google Cloud TTS (khusus pemilik, dibatasi jauh di bawah kuota gratis) ---- */
+const TTS_KEY = process.env.GOOGLE_TTS_KEY || '';
+const TTS_VOICE = process.env.TTS_VOICE || 'ja-JP-Neural2-B';
+const TTS_CAP = 200000; // karakter/bulan, kuota gratis WaveNet/Neural2 ~1 jt
+let ttsUse = { month: '', chars: 0 };
+const ttsCache = new Map();
+function ttsHandler(req, res) {
+  const cors = { 'Access-Control-Allow-Origin': 'https://harisbobby.github.io', 'Access-Control-Allow-Headers': 'Content-Type, X-Owner', 'Access-Control-Allow-Methods': 'POST, OPTIONS', 'Content-Type': 'application/json' };
+  if (req.method === 'OPTIONS') { res.writeHead(204, cors); return res.end(); }
+  if (req.headers['x-owner'] !== OWNER) { res.writeHead(403, cors); return res.end(JSON.stringify({ error: 'Kode pemilik salah.' })); }
+  if (!TTS_KEY) { res.writeHead(503, cors); return res.end(JSON.stringify({ error: 'Suara AI belum aktif: GOOGLE_TTS_KEY belum dipasang.' })); }
+  let body = '';
+  req.on('data', c => { body += c; if (body.length > 20000) req.destroy(); });
+  req.on('end', async () => {
+    try {
+      const { text } = JSON.parse(body);
+      if (!text || text.length > 1000) throw new Error('teks tidak valid');
+      const month = new Date().toISOString().slice(0, 7);
+      if (ttsUse.month !== month) ttsUse = { month, chars: 0 };
+      const hit = ttsCache.get(text);
+      if (hit) { res.writeHead(200, cors); return res.end(JSON.stringify({ audio: hit, cached: true })); }
+      if (ttsUse.chars + text.length > TTS_CAP) { res.writeHead(429, cors); return res.end(JSON.stringify({ error: 'Batas suara AI bulan ini tercapai.' })); }
+      const r = await fetch('https://texttospeech.googleapis.com/v1/text:synthesize?key=' + encodeURIComponent(TTS_KEY), {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ input: { text }, voice: { languageCode: 'ja-JP', name: TTS_VOICE }, audioConfig: { audioEncoding: 'MP3', speakingRate: 0.95 } })
+      });
+      const j = await r.json();
+      if (!j.audioContent) throw new Error((j.error && j.error.message) || 'Google TTS tidak membalas');
+      ttsUse.chars += text.length;
+      if (ttsCache.size < 300) ttsCache.set(text, j.audioContent);
+      res.writeHead(200, cors); res.end(JSON.stringify({ audio: j.audioContent, used: ttsUse.chars, cap: TTS_CAP }));
+    } catch (e) { res.writeHead(502, cors); res.end(JSON.stringify({ error: e.message })); }
+  });
+}
+
 const server = http.createServer((req, res) => {
   if (req.url.split('?')[0] === '/ai') return aiHandler(req, res);
+  if (req.url.split('?')[0] === '/tts') return ttsHandler(req, res);
   if (!['/', '/utopia.html'].includes(req.url.split('?')[0])) { res.writeHead(404); return res.end(); }
   fs.readFile(path.join(__dirname, 'utopia.html'), (err, data) => {
     if (err) { res.writeHead(500); return res.end('utopia.html tidak ditemukan'); }
