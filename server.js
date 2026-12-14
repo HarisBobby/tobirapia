@@ -33,7 +33,7 @@ const muteLeft = p => Math.max(0, (mutedIp.get(p.ip) || 0) - Date.now()); // ban
 
 /* ---- Ngobrol AI (khusus pemilik): proxy ke Groq, kunci hanya di env ---- */
 const AI_KEY = process.env.GROQ_API_KEY || '';
-const AI_MODEL = process.env.AI_MODEL || 'llama-3.3-70b-versatile';
+const AI_MODEL = process.env.AI_MODEL || 'openai/gpt-oss-120b';
 const aiUse = new Map(); // ip -> {day, n}
 function aiHandler(req, res) {
   const cors = { 'Access-Control-Allow-Origin': 'https://harisbobby.github.io', 'Access-Control-Allow-Headers': 'Content-Type, X-Owner', 'Access-Control-Allow-Methods': 'POST, OPTIONS', 'Content-Type': 'application/json' };
@@ -57,7 +57,7 @@ function aiHandler(req, res) {
       });
       const j = await r.json();
       const text = j.choices && j.choices[0] && j.choices[0].message.content;
-      if (!text) throw new Error('AI tidak membalas');
+      if (!text) throw new Error((j.error && j.error.message) || 'AI tidak membalas');
       res.writeHead(200, cors); res.end(JSON.stringify({ text, left: 100 - u.n }));
     } catch (e) { res.writeHead(502, cors); res.end(JSON.stringify({ error: 'Gagal menghubungi AI: ' + e.message })); }
   });
