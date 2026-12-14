@@ -31,7 +31,40 @@ const REP_WAIT = process.env.REPORT_WAIT_MS ? +process.env.REPORT_WAIT_MS : 6000
 const reports = new Map(), mutedIp = new Map(), strikes = new Map(); // reports: ip terlapor -> {kunci pelapor: waktu}; mutedIp: ip -> waktu bebas; strikes: ip -> jumlah pembisuan
 const muteLeft = p => Math.max(0, (mutedIp.get(p.ip) || 0) - Date.now()); // banned: ip -> waktu boleh masuk lagi
 
+/* ---- Ngobrol AI (khusus pemilik): proxy ke Groq, kunci hanya di env ---- */
+const AI_KEY = process.env.GROQ_API_KEY || '';
+const AI_MODEL = process.env.AI_MODEL || 'llama-3.3-70b-versatile';
+const aiUse = new Map(); // ip -> {day, n}
+function aiHandler(req, res) {
+  const cors = { 'Access-Control-Allow-Origin': 'https://harisbobby.github.io', 'Access-Control-Allow-Headers': 'Content-Type, X-Owner', 'Access-Control-Allow-Methods': 'POST, OPTIONS', 'Content-Type': 'application/json' };
+  if (req.method === 'OPTIONS') { res.writeHead(204, cors); return res.end(); }
+  if (req.headers['x-owner'] !== OWNER) { res.writeHead(403, cors); return res.end(JSON.stringify({ error: 'Kode pemilik salah.' })); }
+  if (!AI_KEY) { res.writeHead(503, cors); return res.end(JSON.stringify({ error: 'Fitur AI belum aktif: GROQ_API_KEY belum dipasang di server.' })); }
+  const ip = req.socket.remoteAddress || '?', day = new Date().toISOString().slice(0, 10);
+  const u = aiUse.get(ip) || { day, n: 0 }; if (u.day !== day) { u.day = day; u.n = 0; }
+  if (u.n >= 100) { res.writeHead(429, cors); return res.end(JSON.stringify({ error: 'Batas 100 pesan hari ini tercapai.' })); }
+  let body = '';
+  req.on('data', c => { body += c; if (body.length > 60000) req.destroy(); });
+  req.on('end', async () => {
+    try {
+      const { messages } = JSON.parse(body);
+      if (!Array.isArray(messages) || !messages.length) throw new Error('messages kosong');
+      u.n++; aiUse.set(ip, u);
+      const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + AI_KEY },
+        body: JSON.stringify({ model: AI_MODEL, messages: messages.slice(-20), temperature: 0.7, max_tokens: 800 })
+      });
+      const j = await r.json();
+      const text = j.choices && j.choices[0] && j.choices[0].message.content;
+      if (!text) throw new Error('AI tidak membalas');
+      res.writeHead(200, cors); res.end(JSON.stringify({ text, left: 100 - u.n }));
+    } catch (e) { res.writeHead(502, cors); res.end(JSON.stringify({ error: 'Gagal menghubungi AI: ' + e.message })); }
+  });
+}
+
 const server = http.createServer((req, res) => {
+  if (req.url.split('?')[0] === '/ai') return aiHandler(req, res);
   if (!['/', '/utopia.html'].includes(req.url.split('?')[0])) { res.writeHead(404); return res.end(); }
   fs.readFile(path.join(__dirname, 'utopia.html'), (err, data) => {
     if (err) { res.writeHead(500); return res.end('utopia.html tidak ditemukan'); }
