@@ -42,7 +42,7 @@ function aiHandler(req, res) {
   if (!AI_KEY) { res.writeHead(503, cors); return res.end(JSON.stringify({ error: 'Fitur AI belum aktif: GROQ_API_KEY belum dipasang di server.' })); }
   const ip = req.socket.remoteAddress || '?', day = new Date().toISOString().slice(0, 10);
   const u = aiUse.get(ip) || { day, n: 0 }; if (u.day !== day) { u.day = day; u.n = 0; }
-  if (u.n >= 100) { res.writeHead(429, cors); return res.end(JSON.stringify({ error: 'Batas 100 pesan hari ini tercapai.' })); }
+  if (u.n >= 500) { res.writeHead(429, cors); return res.end(JSON.stringify({ error: 'Batas 500 pesan hari ini tercapai.' })); }
   let body = '';
   req.on('data', c => { body += c; if (body.length > 60000) req.destroy(); });
   req.on('end', async () => {
@@ -58,7 +58,7 @@ function aiHandler(req, res) {
       const j = await r.json();
       const text = j.choices && j.choices[0] && j.choices[0].message.content;
       if (!text) throw new Error((j.error && j.error.message) || 'AI tidak membalas');
-      res.writeHead(200, cors); res.end(JSON.stringify({ text, left: 100 - u.n }));
+      res.writeHead(200, cors); res.end(JSON.stringify({ text, left: 500 - u.n }));
     } catch (e) { res.writeHead(502, cors); res.end(JSON.stringify({ error: 'Gagal menghubungi AI: ' + e.message })); }
   });
 }
