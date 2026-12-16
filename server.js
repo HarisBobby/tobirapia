@@ -31,34 +31,57 @@ const REP_WAIT = process.env.REPORT_WAIT_MS ? +process.env.REPORT_WAIT_MS : 6000
 const reports = new Map(), mutedIp = new Map(), strikes = new Map(); // reports: ip terlapor -> {kunci pelapor: waktu}; mutedIp: ip -> waktu bebas; strikes: ip -> jumlah pembisuan
 const muteLeft = p => Math.max(0, (mutedIp.get(p.ip) || 0) - Date.now()); // banned: ip -> waktu boleh masuk lagi
 
-/* ---- Ngobrol AI (khusus pemilik): proxy ke Groq, kunci hanya di env ---- */
-const AI_KEY = process.env.GROQ_API_KEY || '';
-const AI_MODEL = process.env.AI_MODEL || 'openai/gpt-oss-120b';
+/* ---- AI khusus pemilik: Ngobrol AI pakai Groq (cepat), staf kantor pakai Gemini (tugas panjang).
+   Kunci hanya di env server. Kalau sumber utama belum dipasang / gagal, otomatis coba sumber satunya. ---- */
+const AI_PROVIDERS = {
+  groq: { key: process.env.GROQ_API_KEY || '', model: process.env.AI_MODEL || 'openai/gpt-oss-120b', url: process.env.GROQ_URL || 'https://api.groq.com/openai/v1/chat/completions', env: 'GROQ_API_KEY' },
+  gemini: { key: process.env.GEMINI_API_KEY || '', model: process.env.GEMINI_MODEL || 'gemini-2.5-flash', url: process.env.GEMINI_URL || 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions', env: 'GEMINI_API_KEY' }
+};
+// Klien cukup kirim { staff: 'admin' | 'penerjemah' | 'pemeriksa' | 'ngobrol', messages: [...] }
+const STAFF_PROVIDER = { admin: 'gemini', konten: 'gemini', penerjemah: 'gemini', kaigo: 'gemini', pemeriksa: 'gemini', bahasa: 'gemini', ngobrol: 'groq', chat: 'groq' };
 const aiUse = new Map(); // ip -> {day, n}
+async function aiAsk(name, messages, maxTokens) {
+  const p = AI_PROVIDERS[name];
+  const r = await fetch(p.url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + p.key },
+    body: JSON.stringify({ model: p.model, messages, temperature: 0.7, max_tokens: maxTokens })
+  });
+  const j = await r.json().catch(() => ({}));
+  const text = j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content;
+  if (!text) throw new Error(name + ': ' + ((j.error && j.error.message) || ('HTTP ' + r.status)));
+  return text;
+}
 function aiHandler(req, res) {
   const cors = { 'Access-Control-Allow-Origin': 'https://harisbobby.github.io', 'Access-Control-Allow-Headers': 'Content-Type, X-Owner', 'Access-Control-Allow-Methods': 'POST, OPTIONS', 'Content-Type': 'application/json' };
   if (req.method === 'OPTIONS') { res.writeHead(204, cors); return res.end(); }
   if (req.headers['x-owner'] !== OWNER) { res.writeHead(403, cors); return res.end(JSON.stringify({ error: 'Kode pemilik salah.' })); }
-  if (!AI_KEY) { res.writeHead(503, cors); return res.end(JSON.stringify({ error: 'Fitur AI belum aktif: GROQ_API_KEY belum dipasang di server.' })); }
   const ip = req.socket.remoteAddress || '?', day = new Date().toISOString().slice(0, 10);
   const u = aiUse.get(ip) || { day, n: 0 }; if (u.day !== day) { u.day = day; u.n = 0; }
   if (u.n >= 500) { res.writeHead(429, cors); return res.end(JSON.stringify({ error: 'Batas 500 pesan hari ini tercapai.' })); }
   let body = '';
-  req.on('data', c => { body += c; if (body.length > 60000) req.destroy(); });
+  req.on('data', c => { body += c; if (body.length > 200000) req.destroy(); });
   req.on('end', async () => {
     try {
-      const { messages } = JSON.parse(body);
+      const { messages, staff } = JSON.parse(body);
       if (!Array.isArray(messages) || !messages.length) throw new Error('messages kosong');
+      const clean = messages.slice(-20)
+        .filter(m => m && ['system', 'user', 'assistant'].includes(m.role) && typeof m.content === 'string')
+        .map(m => ({ role: m.role, content: m.content.slice(0, 20000) }));
+      if (!clean.length) throw new Error('messages kosong');
+      const want = STAFF_PROVIDER[String(staff || 'ngobrol').toLowerCase()] || 'groq';
+      const order = [want, want === 'groq' ? 'gemini' : 'groq'].filter(n => AI_PROVIDERS[n].key);
+      if (!order.length) { res.writeHead(503, cors); return res.end(JSON.stringify({ error: 'Fitur AI belum aktif: ' + AI_PROVIDERS[want].env + ' belum dipasang di server.' })); }
       u.n++; aiUse.set(ip, u);
-      const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + AI_KEY },
-        body: JSON.stringify({ model: AI_MODEL, messages: messages.slice(-20), temperature: 0.7, max_tokens: 800 })
-      });
-      const j = await r.json();
-      const text = j.choices && j.choices[0] && j.choices[0].message.content;
-      if (!text) throw new Error((j.error && j.error.message) || 'AI tidak membalas');
-      res.writeHead(200, cors); res.end(JSON.stringify({ text, left: 500 - u.n }));
+      const maxTokens = want === 'gemini' ? 2000 : 800; // tugas staf lebih panjang dari ngobrol
+      let lastErr = null;
+      for (const name of order) {
+        try {
+          const text = await aiAsk(name, clean, maxTokens);
+          res.writeHead(200, cors); return res.end(JSON.stringify({ text, provider: name, left: 500 - u.n }));
+        } catch (e) { lastErr = e; }
+      }
+      throw lastErr || new Error('AI tidak membalas');
     } catch (e) { res.writeHead(502, cors); res.end(JSON.stringify({ error: 'Gagal menghubungi AI: ' + e.message })); }
   });
 }
