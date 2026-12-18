@@ -3,6 +3,12 @@
 // server, Top 100 + streak dari papan peringkat Firebase), nama non-pemilik
 // tanpa simbol/emoji, pengumuman panel yang hanya pemilik bisa ubah (act
 // 'announce', di memori saja — restart server = pengumuman kosong lagi).
+// Lanjutan .287 (18 Des 2026 malam, DITAHAN — upload bareng app .287):
+// presence lokasi pintu: klien mengirim kode loc (mis. 'N3:kosakata',
+// 'UTOPIA', 'LAUNCHER'); server HANYA menerima kode dari daftar putih di
+// bawah (bukan teks bebas), menyimpannya di presence, dan menyebarkannya
+// lewat daftar online. Klien lama tanpa loc = tanpa lokasi (popup klien
+// menampilkan fallback jujur). Tidak ada isi belajar/soal yang dikirim.
 // Lanjutan .286 (18 Des 2026 18:15-18:18 JST): kutipan membawa id pemilik
 // pesan asli (q.id) untuk notif khusus balasan ke saya di klien; distempel
 // server dari pesan aslinya, fallback-nya id klien yang tervalidasi format.
@@ -36,7 +42,7 @@ const SEND_GAP_MS = 1200;             // jeda minimum antar pesan per pengguna
 const SEND_PER_MIN = 20;              // batas pesan per menit per pengguna/IP
 const BAN_MS = 24 * 60 * 60 * 1000;   // blokir pemilik berlaku 24 jam (di memori)
 
-const presence = new Map(); // id -> {id,name,lv,at,ip}
+const presence = new Map(); // id -> {id,name,lv,loc?,at,ip,bd?}
 const msgs = [];            // {seq,id,name,lv,text,at}
 const banned = new Map();   // 'id:..' / 'ip:..' -> waktu bebas
 const sendLog = new Map();  // kunci -> [waktu kirim]
@@ -61,6 +67,22 @@ function adaSimbol(name) { return /[^\p{L}\p{M}\p{N} ._-]/u.test(String(name || 
 function namaTanpaSimbol(name) {
   const t = String(name || '').slice(0, 40).replace(SIMBOL, ' ').replace(/\s+/g, ' ').trim();
   return saring(t).slice(0, 20);
+}
+// Kode lokasi pintu (.287): daftar putih ketat. Bagian sesudah ':' hanya
+// untuk level/Gabungan/Kaigo (seksi dari hash routing app). Apa pun di
+// luar daftar (teks bebas, kode karangan, tipe bukan string) -> undefined,
+// artinya lokasi tidak diketahui — tidak pernah ditebak server.
+const LOC_BASE = new Set(['LAUNCHER', 'N5', 'N4', 'N3', 'N2', 'N1', 'ALL',
+  'UTOPIA', 'CERITA', 'GAME', 'KAIWA', 'PETA', 'KAIGO', 'DIALEK']);
+const LOC_SEC = new Set(['hari', 'kartu', 'latihan', 'progres', 'huruf',
+  'bunpou', 'dasar', 'kanji', 'kosakata', 'baca', 'topik', 'kuis', 'istilah']);
+function locBersih(loc) {
+  if (typeof loc !== 'string' || loc.length > 24) return undefined;
+  const p = loc.split(':');
+  if (p.length > 2 || !LOC_BASE.has(p[0])) return undefined;
+  if (p.length === 1) return p[0];
+  if (!/^(N[1-5]|ALL|KAIGO)$/.test(p[0]) || !LOC_SEC.has(p[1])) return undefined;
+  return p[0] + ':' + p[1];
 }
 // Badge resmi .286. Crown HANYA bila kode pemilik terverifikasi server.
 // Top 100 + streak diverifikasi server dari papan peringkat Firebase yang
@@ -141,7 +163,7 @@ function onlineList() {
   return [...presence.values()]
     .sort((a, b) => a.name.localeCompare(b.name))
     .slice(0, 200)
-    .map(p => ({ id: p.id, name: p.name, lv: p.lv || '', ...(p.bd ? { bd: p.bd } : {}) }));
+    .map(p => ({ id: p.id, name: p.name, lv: p.lv || '', ...(p.loc ? { loc: p.loc } : {}), ...(p.bd ? { bd: p.bd } : {}) }));
 }
 function state(after) {
   const a = Number.isFinite(+after) ? +after : 0;
@@ -235,8 +257,9 @@ function chatHandler(req, res, owner) {
     }
     const lv = /^[A-Za-z0-9+ -]{0,8}$/.test(String(j.lv || '')) ? String(j.lv || '') : '';
     const bd = badgeFor(id, j.bd, own);
+    const loc = locBersih(j.loc);
     if (presence.has(id) || presence.size < MAX_PRESENCE) {
-      presence.set(id, { id, name, lv, at: now, ip, ...(bd ? { bd } : {}) });
+      presence.set(id, { id, name, lv, at: now, ip, ...(loc ? { loc } : {}), ...(bd ? { bd } : {}) });
     }
 
     if (act === 'announce') {
@@ -289,4 +312,4 @@ function ownerHandler(req, res, owner) {
   return send(403, { error: 'Kode pemilik salah.' });
 }
 
-module.exports = { chatHandler, ownerHandler, _test: { saring, namaBersih, namaTanpaSimbol, adaSimbol, badgeFor, kutipan, presence, msgs, banned, prune, pruneMsgs, state, RETENTION_MS, SEND_LAST, MAX_ANN, getAnn: () => ann, setScores(scores) { bangunRank(scores || {}); scoresAt = Date.now(); }, disableScoresFetch() { scoresFetchOn = false; }, reset() { presence.clear(); msgs.length = 0; banned.clear(); sendLog.clear(); ownerTry.clear(); seq = 0; ann = ''; annAt = 0; rankMap = null; scoresAt = 0; } } };
+module.exports = { chatHandler, ownerHandler, _test: { saring, namaBersih, namaTanpaSimbol, adaSimbol, badgeFor, kutipan, locBersih, presence, msgs, banned, prune, pruneMsgs, state, RETENTION_MS, SEND_LAST, MAX_ANN, getAnn: () => ann, setScores(scores) { bangunRank(scores || {}); scoresAt = Date.now(); }, disableScoresFetch() { scoresFetchOn = false; }, reset() { presence.clear(); msgs.length = 0; banned.clear(); sendLog.clear(); ownerTry.clear(); seq = 0; ann = ''; annAt = 0; rankMap = null; scoresAt = 0; } } };
