@@ -1,7 +1,7 @@
 // Server Utopia: pemain online, chat, emote, dan duel. Tanpa paket tambahan.
 // Jalankan: node server.js   lalu buka http://localhost:8080
 // soal.json: pilihan PERTAMA di "o" adalah jawaban benar (diacak otomatis).
-const http = require('http'), fs = require('fs'), path = require('path'), crypto = require('crypto'), bersih = require('./filter'), { subtitleHandler } = require('./subtitle');
+const http = require('http'), fs = require('fs'), path = require('path'), crypto = require('crypto'), bersih = require('./filter'), { subtitleHandler } = require('./subtitle'), { chatHandler } = require('./chat');
 const PORT = process.env.PORT || 8080, MAX = 30, ROUNDS = 5;
 const TIME = +process.env.ROUND_MS || 10000, PAUSE = +process.env.PAUSE_MS || 2000;
 const SOAL = JSON.parse(fs.readFileSync(path.join(__dirname, 'soal.json'), 'utf8'));
@@ -125,6 +125,7 @@ const server = http.createServer((req, res) => {
   if (req.url.split('?')[0] === '/ai') return aiHandler(req, res);
   if (req.url.split('?')[0] === '/tts') return ttsHandler(req, res);
   if (req.url.split('?')[0] === '/subtitle') return subtitleHandler(req, res); // teks subtitle YouTube buat Kaiwa & Shadowing
+  if (req.url.split('?')[0] === '/chat') return chatHandler(req, res, OWNER);
   if (!['/', '/utopia.html'].includes(req.url.split('?')[0])) { res.writeHead(404); return res.end(); }
   fs.readFile(path.join(__dirname, 'utopia.html'), (err, data) => {
     if (err) { res.writeHead(500); return res.end('utopia.html tidak ditemukan'); }
