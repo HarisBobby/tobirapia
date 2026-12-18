@@ -306,34 +306,119 @@ function sanitizeRuby(html, original) {
   if ((s.match(/<rt>/g) || []).length !== (s.match(/<\/rt>/g) || []).length) return null;
   return s;
 }
+// Parse balasan AI secara toleran. Versi lama all-or-nothing: satu array
+// terpotong (max_tokens habis di tengah item, khas chunk 30 kalimat ja
+// yang tiap itemnya berisi arti + furigana ruby) membuat SELURUH chunk
+// dibuang -> arti kosong semua (kasus video QtlOSpxYoaE, subtitle ja
+// otomatis). Sekarang: coba parse utuh dulu (trailing comma dibuang),
+// kalau gagal selamatkan objek {...} yang sudah lengkap dari awal array
+// (prefix yang terpotong tetap urut, jadi pemetaan per indeks aman untuk
+// item yang terselamatkan; sisanya di-retry chunk lebih kecil).
 function parseAiArray(text) {
   const s = String(text || '');
   const a = s.indexOf('['), b = s.lastIndexOf(']');
-  if (a < 0 || b <= a) return null;
-  try { const j = JSON.parse(s.slice(a, b + 1)); return Array.isArray(j) ? j : null; }
-  catch (e) { return null; }
+  if (a >= 0 && b > a) {
+    try {
+      const j = JSON.parse(s.slice(a, b + 1).replace(/,\s*([}\]])/g, '$1'));
+      if (Array.isArray(j) && j.length) return j;
+    } catch (e) { /* lanjut ke penyelamatan objek */ }
+  }
+  if (a < 0) return null;
+  const out = [];
+  let i = a + 1;
+  while (i < s.length) {
+    while (i < s.length && /[\s,]/.test(s[i])) i++;
+    if (s[i] !== '{') break;
+    let depth = 0, inStr = false, esc = false, j = i;
+    for (; j < s.length; j++) {
+      const ch = s[j];
+      if (inStr) {
+        if (esc) esc = false;
+        else if (ch === '\\') esc = true;
+        else if (ch === '"') inStr = false;
+      } else if (ch === '"') inStr = true;
+      else if (ch === '{') depth++;
+      else if (ch === '}') { depth--; if (depth === 0) { j++; break; } }
+    }
+    if (depth !== 0) break; // objek terakhir terpotong: berhenti, jangan karang
+    try { out.push(JSON.parse(s.slice(i, j).replace(/,\s*}/g, '}'))); }
+    catch (e) { break; }
+    i = j;
+  }
+  return out.length ? out : null;
+}
+// Penanda suara subtitle otomatis, mis. [音楽] [歌声]. Kalimat yang isinya
+// cuma penanda diberi arti lokal tanpa AI; penanda di tengah kalimat
+// dibuang dari teks yang dikirim ke AI (membingungkan model dan membuat
+// furigana tidak cocok), teks tampil tetap asli.
+const MARKER_ID = { '音楽': '(musik)', '歌声': '(nyanyian)', '拍手': '(tepuk tangan)', '笑い': '(tawa)', '歓声': '(sorak)' };
+function markerOnlyId(text) {
+  const t = String(text || '').trim();
+  const m = t.match(/^\[([^\]]+)\]$/);
+  return m ? (MARKER_ID[m[1]] || '(suara latar)') : null;
+}
+function cleanForAi(text) {
+  return String(text || '').replace(/\[[^\]]{1,12}\]/g, '').replace(/\s+/g, ' ').trim();
 }
 async function enrichChunk(chunk, lang, aiAsk) {
   const ja = lang === 'ja';
   const sys = 'Kamu penerjemah subtitle untuk pelajar bahasa Jepang orang Indonesia. ' +
     'Balas HANYA array JSON valid, tanpa markdown, jumlah item sama persis dengan masukan dan urutan sama. ' +
+    'Subtitle bisa otomatis (hasil dengar mesin): kalimat mungkin terpotong, tumpang-tindih, atau ada kata salah dengar. ' +
+    'Terjemahkan apa adanya sebaik mungkin, jangan menolak, jangan menambah penjelasan, jangan mengarang kelanjutan kalimat. ' +
     (ja
       ? 'Tiap item: {"id":"arti bahasa Indonesia yang natural","f":"kalimat Jepang ASLI persis, ditambah furigana hanya pada kata berkanji dengan format <ruby>漢字<rt>かんじ</rt></ruby>; kana dan tanda baca biarkan apa adanya; jangan mengubah, menambah, atau menghilangkan kata"}.'
       : 'Tiap item: {"id":"arti bahasa Indonesia yang natural"}.');
   const user = 'Terjemahkan ' + chunk.length + ' kalimat subtitle ' +
     (ja ? 'bahasa Jepang' : 'bahasa ' + lang) + ' ini:\n' +
-    chunk.map((s, i) => (i + 1) + '. ' + s.text).join('\n');
+    chunk.map((s, i) => (i + 1) + '. ' + cleanForAi(s.text)).join('\n');
   const messages = [{ role: 'system', content: sys }, { role: 'user', content: user }];
   let lastErr = null;
   for (const name of ['gemini', 'groq']) {
     try {
       const text = await aiAsk(name, messages, 4000);
       const arr = parseAiArray(text);
-      if (arr && arr.length) return arr;
+      if (arr && arr.length) return arr.slice(0, chunk.length);
       lastErr = new Error(name + ': balasan bukan array JSON');
     } catch (e) { lastErr = e; }
   }
   throw lastErr || new Error('AI tidak membalas');
+}
+// Satu chunk: terapkan hasil AI; item yang belum terisi (array terpotong /
+// item hilang / chunk gagal total) di-retry dengan chunk dibelah dua,
+// sampai 1 kalimat. Arti tidak pernah dikarang: yang tetap gagal dibiarkan
+// kosong dan dihitung sebagai gagal supaya plusError jujur.
+async function enrichGroup(chunk, lang, aiAsk, stats) {
+  if (!chunk.length) return;
+  let arr = null;
+  try { arr = await enrichChunk(chunk, lang, aiAsk); }
+  catch (e) { stats.lastErr = String(e && e.message || e).slice(0, 120); }
+  const sisa = [];
+  chunk.forEach((s, k) => {
+    const r = arr && arr[k];
+    if (r && typeof r.id === 'string' && r.id.trim()) {
+      s.id = r.id.trim().slice(0, 500);
+      if (lang === 'ja' && typeof r.f === 'string') {
+        s.html = sanitizeRuby(r.f, cleanForAi(s.text));
+        // penanda suara yang dibuang sebelum AI tetap ditampilkan
+        if (s.html) {
+          const marks = String(s.text).match(/\[[^\]]{1,12}\]/g);
+          if (marks) s.html += ' ' + marks.join(' ');
+        }
+      }
+    } else sisa.push(s);
+  });
+  if (!sisa.length) return;
+  if (chunk.length === 1) { stats.gagal++; return; }
+  // Belah sisa (bukan seluruh chunk) supaya yang sudah terisi tidak diulang.
+  // Kalau tidak ada satu pun yang terisi, sisa = chunk penuh: belah dua.
+  const mid = Math.ceil(sisa.length / 2);
+  if (sisa.length === chunk.length && sisa.length > 1) {
+    await enrichGroup(sisa.slice(0, mid), lang, aiAsk, stats);
+    await enrichGroup(sisa.slice(mid), lang, aiAsk, stats);
+  } else {
+    await enrichGroup(sisa, lang, aiAsk, stats);
+  }
 }
 // sentences -> salinan dengan .id (arti Indonesia) dan .html (furigana, ja saja)
 async function enrichSentences(sentences, lang, aiAsk) {
@@ -341,26 +426,45 @@ async function enrichSentences(sentences, lang, aiAsk) {
   if (lang === 'id') { out.forEach(s => { s.id = s.text; }); return { sentences: out, plusOk: true }; }
   if (!aiAsk) return { sentences: out, plusOk: false, plusError: 'ai-belum-aktif' };
   const target = out.slice(0, PLUS_MAX_SENT);
+  // Kalimat penanda-saja ([音楽] dll) diisi lokal, tidak usah ke AI.
+  const perluAi = [];
+  for (const s of target) {
+    const mk = lang === 'ja' ? markerOnlyId(s.text) : null;
+    if (mk) s.id = mk; else if (cleanForAi(s.text)) perluAi.push(s);
+    else s.id = s.text;
+  }
+  // Chunk kecil: ja 10 kalimat / maks ~240 karakter (tiap item ja berisi
+  // arti + furigana ruby, output 3-4x input; chunk 30 lama gampang
+  // terpotong max_tokens apalagi model reasoning ikut memakan kuota).
+  const maxSent = lang === 'ja' ? 10 : 15, maxChar = lang === 'ja' ? 240 : 600;
   const chunks = [];
-  for (let i = 0; i < target.length; i += 30) chunks.push([i, target.slice(i, i + 30)]);
-  let gagal = 0, next = 0;
+  let cur = [], curChar = 0;
+  for (const s of perluAi) {
+    const n = cleanForAi(s.text).length;
+    if (cur.length && (cur.length >= maxSent || curChar + n > maxChar)) { chunks.push(cur); cur = []; curChar = 0; }
+    cur.push(s); curChar += n;
+  }
+  if (cur.length) chunks.push(cur);
+  const stats = { gagal: 0, lastErr: '' };
+  let next = 0;
   async function worker() {
-    while (next < chunks.length) {
-      const [start, chunk] = chunks[next++];
-      try {
-        const arr = await enrichChunk(chunk, lang, aiAsk);
-        chunk.forEach((s, k) => {
-          const r = arr[k];
-          if (!r) return;
-          if (typeof r.id === 'string' && r.id.trim()) s.id = r.id.trim().slice(0, 500);
-          if (lang === 'ja' && typeof r.f === 'string') s.html = sanitizeRuby(r.f, s.text);
-        });
-      } catch (e) { gagal++; }
-    }
+    while (next < chunks.length) await enrichGroup(chunks[next++], lang, aiAsk, stats);
   }
   await Promise.all([worker(), worker(), worker(), worker()]);
   const terisi = target.filter(s => s.id).length;
-  return { sentences: out, plusOk: gagal === 0 && terisi > 0, plusPartial: terisi > 0 && (gagal > 0 || out.length > PLUS_MAX_SENT) };
+  const plusOk = stats.gagal === 0 && terisi === target.length && out.length <= PLUS_MAX_SENT;
+  const res = {
+    sentences: out, plusOk,
+    plusPartial: terisi > 0 && !plusOk,
+    terisi, gagal: stats.gagal
+  };
+  if (stats.gagal > 0) {
+    // 'ai-gagal' bila tidak ada satu pun kalimat AI yang terisi (kalimat
+    // penanda lokal seperti [音楽] tidak dihitung sebagai keberhasilan AI)
+    res.plusError = perluAi.length && perluAi.every(s => !s.id) ? 'ai-gagal' : 'ai-gagal-sebagian';
+    if (stats.lastErr) res.plusDetail = stats.lastErr;
+  }
+  return res;
 }
 async function getSubtitlePlus(videoId, wantLang, aiAsk, ip) {
   const base = await getSubtitle(videoId, wantLang);
@@ -380,9 +484,19 @@ async function getSubtitlePlus(videoId, wantLang, aiAsk, ip) {
   const enriched = await enrichSentences(base.sentences, base.lang, aiAsk);
   const out = { lang: base.lang, kind: base.kind, tracks: base.tracks, sentences: enriched.sentences, plusOk: enriched.plusOk, plusPartial: !!enriched.plusPartial };
   if (enriched.plusError) out.plusError = enriched.plusError;
-  if (enriched.plusOk || enriched.plusPartial) {
+  if (enriched.plusDetail) out.plusDetail = enriched.plusDetail;
+  // Hanya hasil lengkap yang di-cache 24 jam. Hasil parsial/gagal TIDAK
+  // di-cache (dulu parsial ikut ter-cache, jadi kalimat kosong terkunci
+  // seharian); permintaan berikutnya boleh mencoba lagi.
+  if (enriched.plusOk) {
     if (plusCache.size >= PLUS_CACHE_MAX) plusCache.delete(plusCache.keys().next().value);
     plusCache.set(key, { at: Date.now(), data: out });
+  } else if (enriched.plusError === 'ai-gagal' && base.lang !== 'id') {
+    // Gagal total: kuota harian dikembalikan, pengguna tidak dihukum
+    // untuk kegagalan AI/server.
+    const u = plusHits.get(ip);
+    if (u && u.n > 0) u.n--;
+    if (plusGlobal.n > 0) plusGlobal.n--;
   }
   return out;
 }
@@ -431,4 +545,4 @@ function subtitleHandler(req, res, aiAsk) {
   jalan(q.get('v') || '', q.get('lang') || '');
 }
 
-module.exports = { subtitleHandler, pickTrack, trackList, eventsToSentences, parseSrvXml, withFmt, classifyOutcome, sanitizeRuby, parseAiArray, enrichSentences };
+module.exports = { subtitleHandler, pickTrack, trackList, eventsToSentences, parseSrvXml, withFmt, classifyOutcome, sanitizeRuby, parseAiArray, enrichSentences, markerOnlyId, cleanForAi };
