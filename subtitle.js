@@ -25,10 +25,20 @@
 //    PO) dan tidak dipakai lagi sebagai bukti "tanpa subtitle".
 'use strict';
 
-const cache = new Map(); // videoId -> {at, data}
+const cache = new Map(); // videoId|lang -> {at, data}
 const CACHE_MS = 6 * 60 * 60 * 1000, CACHE_MAX = 200;
 const hits = new Map(); // ip -> {day, n}
 const DAY_CAP = 300; // per IP per hari, jauh di atas kebutuhan latihan
+// BUILD .285: pilihan bahasa subtitle + arti Indonesia + furigana.
+// Arti/furigana dibuat AI server yang sudah ada (aiAsk dari server.js, kunci
+// hanya di env hosting), di-cache per video+bahasa supaya satu video cukup
+// diterjemahkan sekali untuk semua pengguna.
+const plusCache = new Map(); // videoId|lang -> {at, data}
+const PLUS_CACHE_MS = 24 * 60 * 60 * 1000, PLUS_CACHE_MAX = 100;
+const plusHits = new Map(); // ip -> {day, n} (hanya pengayaan yang belum ter-cache)
+const PLUS_IP_DAY = 60, PLUS_GLOBAL_DAY = 300;
+let plusGlobal = { day: '', n: 0 };
+const PLUS_MAX_SENT = 900; // kalimat yang diperkaya per video
 
 // Urutan: yang terbukti jalan / bebas token PO dulu.
 const CLIENTS = [
@@ -47,19 +57,43 @@ const CLIENTS = [
     client: { clientName: 'MWEB', clientVersion: '2.20241220.01.00', hl: 'ja', gl: 'JP' } }
 ];
 
-function pickTrack(tracks) {
-  if (!Array.isArray(tracks) || !tracks.length) return null;
-  const norm = tracks.map(t => ({
+function normTracks(tracks) {
+  if (!Array.isArray(tracks)) return [];
+  return tracks.map(t => ({
     lang: String(t.languageCode || t.lang_code || ''),
     kind: String(t.kind || ''), // 'asr' = otomatis, '' = manual
     name: String((t.name && (t.name.simpleText || (t.name.runs && t.name.runs[0] && t.name.runs[0].text))) || t.name || ''),
     baseUrl: String(t.baseUrl || '')
   })).filter(t => t.lang && t.baseUrl);
+}
+function langBase(lang) { return String(lang || '').toLowerCase().split('-')[0]; }
+// Daftar bahasa yang tersedia untuk pilihan di aplikasi (tanpa baseUrl).
+function trackList(tracks) {
+  const seen = new Set(), out = [];
+  for (const t of normTracks(tracks)) {
+    const k = langBase(t.lang) + '|' + (t.kind === 'asr' ? 'asr' : 'manual');
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push({ lang: langBase(t.lang), kind: t.kind === 'asr' ? 'asr' : 'manual', name: t.name });
+  }
+  const rank = l => (l === 'ja' ? 0 : l === 'id' ? 1 : l === 'en' ? 2 : 3);
+  return out.sort((a, b) => rank(a.lang) - rank(b.lang) || (a.kind === b.kind ? 0 : a.kind === 'manual' ? -1 : 1));
+}
+function pickTrack(tracks, wantLang) {
+  const norm = normTracks(tracks);
   if (!norm.length) return null;
+  if (wantLang) {
+    const w = langBase(wantLang);
+    const hit = norm.find(t => langBase(t.lang) === w && t.kind !== 'asr') ||
+      norm.find(t => langBase(t.lang) === w);
+    if (hit) return hit;
+    // bahasa diminta tidak ada: jangan diam-diam mengganti bahasa
+    return null;
+  }
   // Jepang manual > Jepang otomatis > Indonesia > Inggris > track pertama
   const order = [['ja', ''], ['ja', 'asr'], ['id', ''], ['id', 'asr'], ['en', ''], ['en', 'asr']];
   for (const [lang, kind] of order) {
-    const hit = norm.find(t => t.lang === lang && t.kind === kind) || norm.find(t => t.lang === lang);
+    const hit = norm.find(t => langBase(t.lang) === lang && t.kind === kind) || norm.find(t => langBase(t.lang) === lang);
     if (hit) return hit;
   }
   return norm[0];
@@ -197,8 +231,9 @@ async function fetchTrackSentences(track, ua) {
   throw lastErr || new Error('track gagal');
 }
 
-async function getSubtitle(videoId) {
-  const hit = cache.get(videoId);
+async function getSubtitle(videoId, wantLang) {
+  const cacheKey = videoId + '|' + (wantLang ? langBase(wantLang) : 'auto');
+  const hit = cache.get(cacheKey);
   if (hit && Date.now() - hit.at < CACHE_MS) return hit.data;
 
   const ev = { okClients: 0, sawCaptionsField: false, botSignals: [], notes: [] };
@@ -222,13 +257,20 @@ async function getSubtitle(videoId) {
     if (renderer) ev.sawCaptionsField = true;
 
     if (Array.isArray(tracks) && tracks.length) {
-      const track = pickTrack(tracks);
+      const track = pickTrack(tracks, wantLang);
+      if (!track && wantLang) {
+        // track ada tapi bahasa yang diminta tidak tersedia di klien ini;
+        // klien lain kadang memberi daftar lebih lengkap, jadi lanjut dulu.
+        ev.notes.push(name + ':bahasa-' + langBase(wantLang) + '-tidak-ada');
+        ev.sawTracks = trackList(tracks);
+        continue;
+      }
       if (track) {
         try {
           const sentences = await fetchTrackSentences(track, c.ua);
-          const out = { lang: track.lang, kind: track.kind || 'manual', sentences };
+          const out = { lang: langBase(track.lang), kind: track.kind === 'asr' ? 'asr' : 'manual', tracks: trackList(tracks), sentences };
           if (cache.size >= CACHE_MAX) cache.delete(cache.keys().next().value);
-          cache.set(videoId, { at: Date.now(), data: out });
+          cache.set(cacheKey, { at: Date.now(), data: out });
           return out;
         } catch (e) {
           ev.notes.push(name + '-track:' + String(e && e.message || e).slice(0, 40));
@@ -241,34 +283,152 @@ async function getSubtitle(videoId) {
     ev.notes.push(name + ':' + (status || 'tanpa-status') + (reason ? ' ' + reason.slice(0, 40) : ''));
   }
 
+  if (wantLang && ev.sawTracks && ev.sawTracks.length) {
+    return { error: 'bahasa-tidak-ada', tracks: ev.sawTracks, detail: ev.notes.join('; ').slice(0, 200) };
+  }
   return { error: classifyOutcome(ev), detail: ev.notes.join('; ').slice(0, 200) };
 }
 
-function subtitleHandler(req, res) {
+/* ---------- arti Indonesia + furigana (AI server, ter-cache) ---------- */
+// Hanya tag ruby/rt yang boleh lolos; teks lain di-escape. Hasil yang teks
+// polosnya tidak sama dengan kalimat asli dibuang (furigana tidak mengarang).
+function sanitizeRuby(html, original) {
+  let s = String(html || '');
+  if (!s || s.length > String(original || '').length * 6 + 200) return null;
+  s = s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  s = s.replace(/&lt;ruby&gt;/g, '<ruby>').replace(/&lt;\/ruby&gt;/g, '</ruby>')
+    .replace(/&lt;rt&gt;/g, '<rt>').replace(/&lt;\/rt&gt;/g, '</rt>');
+  const plain = s.replace(/<rt>[\s\S]*?<\/rt>/g, '').replace(/<\/?ruby>/g, '')
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+  const norm = t => String(t || '').replace(/\s+/g, '');
+  if (norm(plain) !== norm(original)) return null;
+  if ((s.match(/<ruby>/g) || []).length !== (s.match(/<\/ruby>/g) || []).length) return null;
+  if ((s.match(/<rt>/g) || []).length !== (s.match(/<\/rt>/g) || []).length) return null;
+  return s;
+}
+function parseAiArray(text) {
+  const s = String(text || '');
+  const a = s.indexOf('['), b = s.lastIndexOf(']');
+  if (a < 0 || b <= a) return null;
+  try { const j = JSON.parse(s.slice(a, b + 1)); return Array.isArray(j) ? j : null; }
+  catch (e) { return null; }
+}
+async function enrichChunk(chunk, lang, aiAsk) {
+  const ja = lang === 'ja';
+  const sys = 'Kamu penerjemah subtitle untuk pelajar bahasa Jepang orang Indonesia. ' +
+    'Balas HANYA array JSON valid, tanpa markdown, jumlah item sama persis dengan masukan dan urutan sama. ' +
+    (ja
+      ? 'Tiap item: {"id":"arti bahasa Indonesia yang natural","f":"kalimat Jepang ASLI persis, ditambah furigana hanya pada kata berkanji dengan format <ruby>漢字<rt>かんじ</rt></ruby>; kana dan tanda baca biarkan apa adanya; jangan mengubah, menambah, atau menghilangkan kata"}.'
+      : 'Tiap item: {"id":"arti bahasa Indonesia yang natural"}.');
+  const user = 'Terjemahkan ' + chunk.length + ' kalimat subtitle ' +
+    (ja ? 'bahasa Jepang' : 'bahasa ' + lang) + ' ini:\n' +
+    chunk.map((s, i) => (i + 1) + '. ' + s.text).join('\n');
+  const messages = [{ role: 'system', content: sys }, { role: 'user', content: user }];
+  let lastErr = null;
+  for (const name of ['gemini', 'groq']) {
+    try {
+      const text = await aiAsk(name, messages, 4000);
+      const arr = parseAiArray(text);
+      if (arr && arr.length) return arr;
+      lastErr = new Error(name + ': balasan bukan array JSON');
+    } catch (e) { lastErr = e; }
+  }
+  throw lastErr || new Error('AI tidak membalas');
+}
+// sentences -> salinan dengan .id (arti Indonesia) dan .html (furigana, ja saja)
+async function enrichSentences(sentences, lang, aiAsk) {
+  const out = sentences.map(s => ({ ...s, id: null, html: null }));
+  if (lang === 'id') { out.forEach(s => { s.id = s.text; }); return { sentences: out, plusOk: true }; }
+  if (!aiAsk) return { sentences: out, plusOk: false, plusError: 'ai-belum-aktif' };
+  const target = out.slice(0, PLUS_MAX_SENT);
+  const chunks = [];
+  for (let i = 0; i < target.length; i += 30) chunks.push([i, target.slice(i, i + 30)]);
+  let gagal = 0, next = 0;
+  async function worker() {
+    while (next < chunks.length) {
+      const [start, chunk] = chunks[next++];
+      try {
+        const arr = await enrichChunk(chunk, lang, aiAsk);
+        chunk.forEach((s, k) => {
+          const r = arr[k];
+          if (!r) return;
+          if (typeof r.id === 'string' && r.id.trim()) s.id = r.id.trim().slice(0, 500);
+          if (lang === 'ja' && typeof r.f === 'string') s.html = sanitizeRuby(r.f, s.text);
+        });
+      } catch (e) { gagal++; }
+    }
+  }
+  await Promise.all([worker(), worker(), worker(), worker()]);
+  const terisi = target.filter(s => s.id).length;
+  return { sentences: out, plusOk: gagal === 0 && terisi > 0, plusPartial: terisi > 0 && (gagal > 0 || out.length > PLUS_MAX_SENT) };
+}
+async function getSubtitlePlus(videoId, wantLang, aiAsk, ip) {
+  const base = await getSubtitle(videoId, wantLang);
+  if (base.error) return base;
+  const key = videoId + '|' + base.lang;
+  const hit = plusCache.get(key);
+  if (hit && Date.now() - hit.at < PLUS_CACHE_MS) return hit.data;
+  if (base.lang !== 'id') {
+    const day = new Date().toISOString().slice(0, 10);
+    if (plusGlobal.day !== day) plusGlobal = { day, n: 0 };
+    const u = plusHits.get(ip) || { day, n: 0 }; if (u.day !== day) { u.day = day; u.n = 0; }
+    if (u.n >= PLUS_IP_DAY || plusGlobal.n >= PLUS_GLOBAL_DAY) {
+      return { ...base, sentences: base.sentences.map(s => ({ ...s, id: null, html: null })), plusOk: false, plusError: 'batas-harian' };
+    }
+    u.n++; plusHits.set(ip, u); plusGlobal.n++;
+  }
+  const enriched = await enrichSentences(base.sentences, base.lang, aiAsk);
+  const out = { lang: base.lang, kind: base.kind, tracks: base.tracks, sentences: enriched.sentences, plusOk: enriched.plusOk, plusPartial: !!enriched.plusPartial };
+  if (enriched.plusError) out.plusError = enriched.plusError;
+  if (enriched.plusOk || enriched.plusPartial) {
+    if (plusCache.size >= PLUS_CACHE_MAX) plusCache.delete(plusCache.keys().next().value);
+    plusCache.set(key, { at: Date.now(), data: out });
+  }
+  return out;
+}
+
+// GET  /subtitle?v=VIDEOID[&lang=ja|id|en]        -> kalimat + daftar bahasa
+// POST /subtitle-plus {v, lang}                    -> + arti Indonesia/furigana
+function subtitleHandler(req, res, aiAsk) {
+  const plus = req.url.split('?')[0] === '/subtitle-plus';
   const cors = {
     'Access-Control-Allow-Origin': 'https://harisbobby.github.io',
-    'Access-Control-Allow-Methods': 'GET, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'public, max-age=3600'
+    'Cache-Control': plus ? 'no-store' : 'public, max-age=3600'
   };
+  const send = (code, obj) => { res.writeHead(code, cors); res.end(JSON.stringify(obj)); };
   if (req.method === 'OPTIONS') { res.writeHead(204, cors); return res.end(); }
-  if (req.method !== 'GET') { res.writeHead(405, cors); return res.end(JSON.stringify({ error: 'method' })); }
-  const v = new URL(req.url, 'http://x').searchParams.get('v') || '';
-  if (!/^[A-Za-z0-9_-]{11}$/.test(v)) { res.writeHead(400, cors); return res.end(JSON.stringify({ error: 'id-tidak-valid' })); }
-
   const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '?').split(',')[0].trim();
   const day = new Date().toISOString().slice(0, 10);
   const u = hits.get(ip) || { day, n: 0 }; if (u.day !== day) { u.day = day; u.n = 0; }
-  if (u.n >= DAY_CAP) { res.writeHead(429, cors); return res.end(JSON.stringify({ error: 'batas-harian' })); }
+  if (u.n >= DAY_CAP) return send(429, { error: 'batas-harian' });
   u.n++; hits.set(ip, u);
 
-  getSubtitle(v).then(data => {
-    res.writeHead(!data.error ? 200 : data.error === 'no-subtitle' ? 404 : 502, cors);
-    res.end(JSON.stringify(data));
-  }).catch(e => {
-    res.writeHead(502, cors);
-    res.end(JSON.stringify({ error: 'ditolak-youtube', detail: String(e && e.message || e).slice(0, 120) }));
-  });
+  const jalan = (v, lang) => {
+    if (!/^[A-Za-z0-9_-]{11}$/.test(v || '')) return send(400, { error: 'id-tidak-valid' });
+    const want = /^[a-z]{2,3}(-[a-z0-9]+)?$/i.test(lang || '') ? lang : '';
+    const p = plus ? getSubtitlePlus(v, want, aiAsk, ip) : getSubtitle(v, want);
+    p.then(data => {
+      send(!data.error ? 200 : (data.error === 'no-subtitle' || data.error === 'bahasa-tidak-ada') ? 404 : 502, data);
+    }).catch(e => {
+      send(502, { error: 'ditolak-youtube', detail: String(e && e.message || e).slice(0, 120) });
+    });
+  };
+  if (plus) {
+    if (req.method !== 'POST') return send(405, { error: 'method' });
+    let body = '';
+    req.on('data', c => { body += c; if (body.length > 4096) req.destroy(); });
+    req.on('end', () => {
+      let j; try { j = JSON.parse(body || '{}'); } catch (e) { return send(400, { error: 'json' }); }
+      jalan(String(j.v || ''), String(j.lang || ''));
+    });
+    return;
+  }
+  if (req.method !== 'GET') return send(405, { error: 'method' });
+  const q = new URL(req.url, 'http://x').searchParams;
+  jalan(q.get('v') || '', q.get('lang') || '');
 }
 
-module.exports = { subtitleHandler, pickTrack, eventsToSentences, parseSrvXml, withFmt, classifyOutcome };
+module.exports = { subtitleHandler, pickTrack, trackList, eventsToSentences, parseSrvXml, withFmt, classifyOutcome, sanitizeRuby, parseAiArray, enrichSentences };

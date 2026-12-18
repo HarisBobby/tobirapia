@@ -5,8 +5,10 @@
 //   send -> simpan pesan (tersaring kata kasar + tautan), balas sama seperti ping
 //   del  -> hapus pesan: pemilik (header X-Owner) siapa pun, pengguna pesannya sendiri
 //   ban  -> pemilik saja: blokir id (+IP terakhirnya) dan hapus pesan-pesannya
-// Semua di memori (riwayat 200 pesan terakhir); server restart = riwayat bersih,
-// kehadiran terbangun lagi dari heartbeat berikutnya. Tanpa paket tambahan.
+// Semua di memori; riwayat disimpan 24 jam (BUILD .285, permintaan Haris),
+// tapi yang dikirim ke klien saat membuka dibatasi 200 pesan terakhir supaya
+// ringan. Server restart = riwayat bersih, kehadiran terbangun lagi dari
+// heartbeat berikutnya. Tanpa paket tambahan.
 // Wiring di server.js (2 baris):
 //   const { chatHandler } = require('./chat');
 //   if (req.url.split('?')[0] === '/chat') return chatHandler(req, res, OWNER);
@@ -15,7 +17,10 @@ const crypto = require('crypto');
 const bersih = require('./filter');
 
 const ONLINE_MS = 3 * 60 * 1000;      // online = heartbeat < 3 menit
-const MAX_MSGS = 200;                 // riwayat yang disimpan
+const RETENTION_MS = 24 * 60 * 60 * 1000; // riwayat disimpan sehari
+const MAX_MSGS = 5000;                // pagar memori riwayat 24 jam
+const SEND_LAST = 200;                // maks pesan dikirim saat klien membuka (after=0)
+const SEND_PAGE = 500;                // maks pesan per balasan polling
 const MAX_PRESENCE = 3000;            // pagar memori
 const MAX_TEXT = 300;
 const SEND_GAP_MS = 1200;             // jeda minimum antar pesan per pengguna
@@ -37,9 +42,17 @@ function saring(teks) {
 function namaBersih(name) {
   return saring(String(name || '').slice(0, 20)).slice(0, 20);
 }
+function pruneMsgs(now) {
+  const batas = now - RETENTION_MS;
+  let i = 0;
+  while (i < msgs.length && msgs[i].at <= batas) i++;
+  if (i) msgs.splice(0, i);
+  while (msgs.length > MAX_MSGS) msgs.shift();
+}
 function prune(now) {
   for (const [id, p] of presence) if (now - p.at > ONLINE_MS) presence.delete(id);
   for (const [k, until] of banned) if (until <= now) banned.delete(k);
+  pruneMsgs(now);
 }
 function onlineList() {
   return [...presence.values()]
@@ -49,7 +62,13 @@ function onlineList() {
 }
 function state(after) {
   const a = Number.isFinite(+after) ? +after : 0;
-  return { ok: true, seq, online: onlineList(), msgs: msgs.filter(m => m.seq > a) };
+  // after=0 (baru membuka / sinkron penuh): kirim 200 terakhir saja, riwayat
+  // 24 jam tetap utuh di server. Polling lanjutan dibatasi per balasan;
+  // klien mengejar sisanya di polling berikutnya karena seq tertinggi dikirim.
+  const sisa = a > 0 ? msgs.filter(m => m.seq > a) : null;
+  const out = sisa ? sisa.slice(0, SEND_PAGE) : msgs.slice(-SEND_LAST);
+  const seqKirim = sisa && sisa.length > out.length && out.length ? out[out.length - 1].seq : seq;
+  return { ok: true, seq: seqKirim, online: onlineList(), msgs: out };
 }
 function isOwner(req, owner) {
   const given = req.headers['x-owner'];
@@ -138,4 +157,30 @@ function chatHandler(req, res, owner) {
   });
 }
 
-module.exports = { chatHandler, _test: { saring, namaBersih, presence, msgs, banned, reset() { presence.clear(); msgs.length = 0; banned.clear(); sendLog.clear(); seq = 0; } } };
+// Cek kode pemilik saja (gerbang Kantor Staf Tobira, BUILD .285): klien
+// mengirim kode lewat header X-Owner, server menjawab ok/tidak tanpa efek
+// samping. Percobaan dibatasi per IP supaya tidak bisa ditebak beruntun.
+const ownerTry = new Map(); // ip -> [waktu percobaan gagal]
+function ownerHandler(req, res, owner) {
+  const cors = {
+    'Access-Control-Allow-Origin': 'https://harisbobby.github.io',
+    'Access-Control-Allow-Headers': 'Content-Type, X-Owner',
+    'Access-Control-Allow-Methods': 'POST, OPTIONS',
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store'
+  };
+  const send = (code, obj) => { res.writeHead(code, cors); res.end(JSON.stringify(obj)); };
+  if (req.method === 'OPTIONS') { res.writeHead(204, cors); return res.end(); }
+  if (req.method !== 'POST') return send(405, { error: 'method' });
+  req.resume();
+  const now = Date.now();
+  const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '?').split(',')[0].trim();
+  const gagal = (ownerTry.get(ip) || []).filter(t => now - t < 60000);
+  if (gagal.length >= 10) { ownerTry.set(ip, gagal); return send(429, { error: 'Terlalu banyak percobaan. Tunggu sebentar ya.' }); }
+  if (isOwner(req, owner)) { ownerTry.delete(ip); return send(200, { ok: true }); }
+  gagal.push(now); ownerTry.set(ip, gagal);
+  if (ownerTry.size > 5000) for (const [k, v] of ownerTry) if (!v.length || now - v[v.length - 1] > 60000) ownerTry.delete(k);
+  return send(403, { error: 'Kode pemilik salah.' });
+}
+
+module.exports = { chatHandler, ownerHandler, _test: { saring, namaBersih, presence, msgs, banned, prune, pruneMsgs, state, RETENTION_MS, SEND_LAST, reset() { presence.clear(); msgs.length = 0; banned.clear(); sendLog.clear(); ownerTry.clear(); seq = 0; } } };
