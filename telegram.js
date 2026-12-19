@@ -35,6 +35,12 @@ const IMAGE_TIMEOUT_MS = +process.env.TELEGRAM_IMAGE_TIMEOUT_MS || 300000; // an
 const IMAGE_POLL_MS = 5000;
 // Model gambar umum yang diutamakan bila sedang online (cepat + prompt bebas).
 const IMAGE_MODEL_PREF = ['Deliberate', 'stable_diffusion', 'Anything Diffusion', 'AlbedoBase XL (SDXL)', 'Flux.1-Schnell fp8 (Compact)'];
+// /status/models TIDAK punya field nsfw; penanda model menerima NSFW ada di
+// referensi model resmi AI Horde (field nsfw:true per model). Dipakai supaya
+// permintaan dewasa dilayani model yang memang menerima NSFW, bukan model
+// umum yang pekerja-nya menyensor hasil.
+const IMAGE_MODEL_REF_URL = process.env.TELEGRAM_HORDE_IMAGE_REF_URL ||
+  'https://raw.githubusercontent.com/db0/AI-Horde-image-model-reference/main/stable_diffusion.json';
 const IMAGE_CMD = /^\/(gambar|img)(?:@\w+)?(?:\s+([\s\S]+))?$/i;
 
 function createTelegramBot(opts) {
@@ -51,6 +57,7 @@ function createTelegramBot(opts) {
   const imageBase = (opts.imageBase || HORDE_IMAGE_BASE).replace(/\/$/, '');
   const imageTimeoutMs = opts.imageTimeoutMs || IMAGE_TIMEOUT_MS;
   const imagePollMs = opts.imagePollMs != null ? opts.imagePollMs : IMAGE_POLL_MS;
+  const imageRefUrl = opts.imageRefUrl || IMAGE_MODEL_REF_URL;
   const thinkingMs = opts.thinkingMs != null ? opts.thinkingMs : THINKING_MS;
   const log = opts.log || console.log;
   const histories = new Map();                    // chat_id -> [{role, content}]
@@ -116,9 +123,13 @@ function createTelegramBot(opts) {
     };
   }
 
-  // Pilih satu model gambar yang sedang online: utamakan model umum yang
-  // cepat, selain itu pekerja terbanyak + antrean tersedikit.
-  async function pickImageModel() {
+  // Pilih daftar model gambar online yang menerima NSFW (longgar dewasa):
+  // field nsfw:true dari referensi model resmi Horde, pekerja terbanyak dulu,
+  // lalu eta/antrean tersedikit. Model inpainting dilewati. Bila referensi
+  // tidak terjangkau / tidak ada model NSFW online, jatuh ke model bernama
+  // NSFW, lalu model umum pilihan, lalu pekerja terbanyak — gambar biasa
+  // tetap jalan. Hasilnya daftar nama (maks 3) untuk percobaan + retry.
+  async function pickImageModels() {
     if (imgModelCache && Date.now() - imgModelCacheAt < MODEL_CACHE_MS) return imgModelCache;
     const r = await fetchImpl(imageBase + '/status/models?type=image', {
       headers: hordeImgHeaders(), signal: AbortSignal.timeout(30000)
@@ -127,17 +138,31 @@ function createTelegramBot(opts) {
     if (!r.ok || !Array.isArray(j)) throw new Error('AI Horde status/models: HTTP ' + r.status);
     const online = j.filter(m => m && m.name && m.count > 0);
     if (!online.length) throw new Error('AI Horde: tidak ada model gambar online');
-    let pick = null;
-    for (const name of IMAGE_MODEL_PREF) {
-      pick = online.find(m => m.name === name);
-      if (pick) break;
+    let ref = null;
+    try {
+      const rr = await fetchImpl(imageRefUrl, { signal: AbortSignal.timeout(30000) });
+      const rj = await rr.json().catch(() => null);
+      if (rr.ok && rj && typeof rj === 'object') ref = rj;
+    } catch (e) { /* referensi gagal: pakai cadangan nama di bawah */ }
+    const byWorkers = (a, b) => (b.count - a.count) ||
+      ((a.eta || 0) - (b.eta || 0)) || ((a.queued || 0) - (b.queued || 0));
+    let ranked = [];
+    if (ref) {
+      ranked = online.filter(m => {
+        const info = ref[m.name];
+        return info && info.nsfw === true && !info.inpainting && !/inpainting/i.test(m.name);
+      }).sort(byWorkers);
     }
-    if (!pick) {
-      online.sort((a, b) => (b.count - a.count) || ((a.queued || 0) - (b.queued || 0)));
-      pick = online[0];
+    if (!ranked.length) {
+      ranked = online.filter(m => /nsfw/i.test(m.name) && !/inpainting/i.test(m.name)).sort(byWorkers);
     }
-    imgModelCache = pick.name; imgModelCacheAt = Date.now();
-    return pick.name;
+    if (!ranked.length) {
+      const pref = IMAGE_MODEL_PREF.map(n => online.find(m => m.name === n)).filter(Boolean);
+      ranked = pref.length ? pref : online.slice().sort(byWorkers);
+    }
+    const names = ranked.slice(0, 3).map(m => m.name);
+    imgModelCache = names; imgModelCacheAt = Date.now();
+    return names;
   }
 
   const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -155,7 +180,27 @@ function createTelegramBot(opts) {
       if (usedToday >= DAILY_CAP) return await send(chatId, 'Batas pesan AI hari ini tercapai, coba lagi besok ya.');
       await send(chatId, 'Lagi dibuat gambarnya… antre AI Horde bisa beberapa menit ya.');
       tg('sendChatAction', { chat_id: chatId, action: 'upload_photo' }).catch(() => {});
-      const model = await pickImageModel();
+      const models = await pickImageModels();
+      const deadline = Date.now() + imageTimeoutMs;
+      // Hasil disensor pekerja -> coba model NSFW berikutnya sekali sebelum
+      // menyerah; batas waktu antre dibagi untuk semua percobaan.
+      for (let attempt = 0; attempt < Math.min(2, models.length); attempt++) {
+        const gen = await generateOnce(chatId, prompt, models[attempt], deadline);
+        if (gen && gen.censored) {
+          log('[telegram] gambar disensor model ' + models[attempt] +
+            (attempt + 1 < Math.min(2, models.length) ? ', coba model lain' : ''));
+          continue;
+        }
+        usedToday++;
+        return await sendPhoto(chatId, gen.img, '🎨 ' + prompt.slice(0, 200));
+      }
+      return await send(chatId, 'Maaf, gambarnya tetap disensor AI Horde walau sudah dicoba model lain. Coba deskripsi lain ya.');
+    } finally { imgBusy.delete(chatId); }
+  }
+
+  // Satu percobaan pembuatan gambar dengan satu model: kirim async, polling
+  // sampai selesai/timeout. Mengembalikan generasi (termasuk censored:true).
+  async function generateOnce(chatId, prompt, model, deadline) {
       const r = await fetchImpl(imageBase + '/generate/async', {
         method: 'POST',
         headers: hordeImgHeaders(),
@@ -174,7 +219,6 @@ function createTelegramBot(opts) {
         imgModelCache = null;
         throw new Error('AI Horde generate: ' + scrub(j.message || ('HTTP ' + r.status)));
       }
-      const deadline = Date.now() + imageTimeoutMs;
       for (;;) {
         if (Date.now() > deadline) {
           throw new Error('AI Horde gambar timeout sesudah ' + Math.round(imageTimeoutMs / 1000) + ' detik (antrean penuh)');
@@ -194,11 +238,8 @@ function createTelegramBot(opts) {
         const sj = await sr.json().catch(() => ({}));
         const gen = sj.generations && sj.generations[0];
         if (!sr.ok || !gen || !gen.img) throw new Error('AI Horde status: hasil gambar kosong');
-        if (gen.censored) return await send(chatId, 'Maaf, gambarnya disensor AI Horde. Coba deskripsi lain ya.');
-        usedToday++;
-        return await sendPhoto(chatId, gen.img, '🎨 ' + prompt.slice(0, 200));
+        return gen;   // censored:true ditangani pemanggil (retry model lain)
       }
-    } finally { imgBusy.delete(chatId); }
   }
 
   // Pilih sampai 5 model chat yang sedang online di AI Horde.
