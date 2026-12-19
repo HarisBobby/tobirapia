@@ -1,4 +1,11 @@
 // Chat Online + daftar online untuk Nihongo No Tobira (gelembung chat).
+// BUILD .304: mention @nama (m.mn [{id,name}] divalidasi server terhadap
+// presence: id ada, nama persis nama presence, @nama ada di teks, maks 5,
+// bukan diri sendiri; @nama online yang diketik manual juga dikenali),
+// reaksi emoji per pesan (act 'react', m.rx {uid:emoji}, satu per orang,
+// ketuk emoji sama = batal, daftar putih emoji), stiker chibi (m.st id
+// dari daftar putih pose yang sudah ada di aplikasi; teks boleh kosong).
+// Semuanya ikut persisten riwayat 24 jam dan divalidasi ulang saat muat.
 // BUILD .286: balas mengutip (q), badge resmi (bd: crown pemilik terverifikasi
 // server, Top 100 + streak dari papan peringkat Firebase), nama non-pemilik
 // tanpa simbol/emoji, pengumuman panel yang hanya pemilik bisa ubah (act
@@ -22,10 +29,11 @@
 //   send -> simpan pesan (tersaring kata kasar + tautan), balas sama seperti ping
 //   del  -> hapus pesan: pemilik (header X-Owner) siapa pun, pengguna pesannya sendiri
 //   ban  -> pemilik saja: blokir id (+IP terakhirnya) dan hapus pesan-pesannya
-// Semua di memori; riwayat disimpan 24 jam (BUILD .285, permintaan Haris),
-// tapi yang dikirim ke klien saat membuka dibatasi 200 pesan terakhir supaya
-// ringan. Server restart = riwayat bersih, kehadiran terbangun lagi dari
-// heartbeat berikutnya. Tanpa paket tambahan.
+// Riwayat disimpan 24 jam (BUILD .285, permintaan Haris) dan persisten ke
+// file JSON (BUILD .288, diperkuat sesudahnya: deteksi volume otomatis +
+// fsync + log mode simpan), tapi yang dikirim ke klien saat membuka
+// dibatasi 200 pesan terakhir supaya ringan. Kehadiran terbangun lagi dari
+// heartbeat berikutnya sesudah restart. Tanpa paket tambahan.
 // Wiring di server.js (2 baris):
 //   const { chatHandler } = require('./chat');
 //   if (req.url.split('?')[0] === '/chat') return chatHandler(req, res, OWNER);
@@ -43,6 +51,10 @@ const MAX_PRESENCE = 3000;            // pagar memori
 const MAX_TEXT = 300;
 const MAX_QUOTE = 80;                 // cuplikan kutipan balasan
 const MAX_ANN = 200;                  // pengumuman panel oleh pemilik
+const MAX_MENTION = 5;                // maks mention per pesan
+const REACTIONS = new Set(['❤️', '😂', '😮', '😢', '👍', '🙏', '🔥', '🎉']);
+const STICKERS = new Set(['sambut', 'trofi', 'selamat', 'semangat', 'menangis',
+  'selebrasi', 'jempol', 'senang', 'ngambek', 'tidur', 'ketakutan']);
 const SEND_GAP_MS = 1200;             // jeda minimum antar pesan per pengguna
 const SEND_PER_MIN = 20;              // batas pesan per menit per pengguna/IP
 const BAN_MS = 24 * 60 * 60 * 1000;   // blokir pemilik berlaku 24 jam (di memori)
@@ -145,12 +157,46 @@ function kutipan(jq) {
   if (!jq || typeof jq !== 'object') return undefined;
   const qseq = Math.floor(+jq.seq) || 0;
   const orig = msgs.find(m => m.seq === qseq);
-  if (orig) return { seq: orig.seq, id: orig.id, name: orig.name, text: String(orig.text).slice(0, MAX_QUOTE) };
+  if (orig) return { seq: orig.seq, id: orig.id, name: orig.name, text: String(orig.text || (orig.st ? '[Stiker]' : '')).slice(0, MAX_QUOTE) };
   const name = namaTanpaSimbol(jq.name);
   const text = saring(String(jq.text || '').slice(0, MAX_QUOTE));
   if (!name || !text || text === '[tautan disaring]') return undefined;
   const qid = ID_OK.test(String(jq.id || '')) ? String(jq.id) : undefined;
   return { seq: qseq, ...(qid ? { id: qid } : {}), name, text };
+}
+// Mention .304: klien mengirim mn [{id,name}] pilihan dari daftar @;
+// server HANYA menerima yang cocok presence saat ini (id online, nama
+// persis nama presence-nya — nama pengguna biasa sudah tanpa simbol,
+// nama pemilik apa adanya), @nama benar-benar ada di teks, bukan diri
+// sendiri, maks MAX_MENTION. Selain itu @nama orang online yang diketik
+// manual di teks juga dikenali (nama terpanjang dulu). Hasil distempel
+// server sebagai m.mn supaya notif klien hanya ke yang disebut.
+function mentionBersih(jmn, text, selfId) {
+  const out = [], seen = new Set();
+  const add = (id, name) => {
+    if (!id || id === selfId || seen.has(id) || out.length >= MAX_MENTION) return;
+    seen.add(id); out.push({ id, name });
+  };
+  if (Array.isArray(jmn)) {
+    for (const x of jmn.slice(0, 20)) {
+      if (!x || typeof x !== 'object') continue;
+      const id = String(x.id || '');
+      if (!ID_OK.test(id)) continue;
+      const p = presence.get(id);
+      if (!p) continue;                       // tidak online / id karangan
+      if (String(x.name || '') !== p.name) continue; // nama harus persis
+      if (!String(text).includes('@' + p.name)) continue;
+      add(id, p.name);
+    }
+  }
+  const orang = [...presence.values()].sort((a, b) => b.name.length - a.name.length);
+  for (const p of orang) {
+    if (out.length >= MAX_MENTION) break;
+    if (p.id === selfId || seen.has(p.id)) continue;
+    const escRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (new RegExp('(^|[\\s(])@' + escRe(p.name) + '(?![\\p{L}\\p{N}])', 'u').test(text)) add(p.id, p.name);
+  }
+  return out;
 }
 function pruneMsgs(now) {
   const batas = now - RETENTION_MS;
@@ -177,17 +223,47 @@ function prune(now) {
 //   menulis file tiap pesan; flushChat() memaksa tulis sekarang (dipakai
 //   server saat SIGTERM/SIGINT). Gagal tulis (mis. filesystem read-only)
 //   hanya dicatat di log — chat tetap jalan dari memori.
-// CATATAN HOSTING: di Northflank filesystem container umumnya ephemeral;
-// file ini hanya awet melewati restart/redeploy bila DATA_DIR menunjuk
-// volume persisten yang terpasang. Tanpa volume, persistensi ini tetap
-// menolong restart proses di container yang sama, tapi tidak redeploy.
+// CATATAN HOSTING: di Northflank filesystem container ephemeral; file ini
+// hanya awet melewati redeploy bila berada di volume persisten. Urutan
+// pilihan lokasi: CHAT_DATA_FILE > DATA_DIR/chat.json > mount volume umum
+// yang SUDAH ADA dan bisa ditulis (/data, /var/data, /mnt/data — mount
+// volume membuat direktorinya ada; kode TIDAK membuat /data sendiri karena
+// itu hanya folder ephemeral biasa) > chat-data.json di samping file ini
+// (ephemeral: awet restart proses, HILANG saat redeploy). Mode simpan
+// dicatat di log saat start supaya kelihatan apakah sudah persisten.
+// Langkah Northflank: service tobirapia -> Volumes -> Add volume (nama
+// mis. tobirapia-data, ukuran terkecil cukup), container mount path /data,
+// lalu Environment: DATA_DIR=/data, restart/redeploy. Sesudah itu log
+// harus berbunyi "mode: env DATA_DIR". board.json server.js ikut DATA_DIR.
 // Pengumuman TIDAK kedaluwarsa 24 jam (tetap sampai pemilik mengubah/
 // mengosongkannya); yang dibuang >24 jam hanya pesan, saat muat, berkala,
 // dan di tiap permintaan (prune lama). Ban/presence tetap di memori saja.
 const PERSIST_ON = process.env.CHAT_PERSIST !== '0';
+const pathMod = require('path');
+function mountVolumeAda() {
+  for (const d of ['/data', '/var/data', '/mnt/data']) {
+    try {
+      if (fs.statSync(d).isDirectory()) { fs.accessSync(d, fs.constants.W_OK); return d; }
+    } catch (e) { /* tidak ada / tidak bisa ditulis: coba berikutnya */ }
+  }
+  return null;
+}
+const VOLUME_DIR = (!process.env.CHAT_DATA_FILE && !process.env.DATA_DIR) ? mountVolumeAda() : null;
 const DATA_FILE = process.env.CHAT_DATA_FILE
-  || (process.env.DATA_DIR ? require('path').join(process.env.DATA_DIR, 'chat.json')
-      : require('path').join(__dirname, 'chat-data.json'));
+  || (process.env.DATA_DIR ? pathMod.join(process.env.DATA_DIR, 'chat.json')
+      : VOLUME_DIR ? pathMod.join(VOLUME_DIR, 'chat.json')
+      : pathMod.join(__dirname, 'chat-data.json'));
+const PERSIST_MODE = process.env.CHAT_DATA_FILE ? 'env CHAT_DATA_FILE'
+  : process.env.DATA_DIR ? 'env DATA_DIR'
+  : VOLUME_DIR ? 'volume terdeteksi ' + VOLUME_DIR
+  : 'ephemeral (di dalam container)';
+if (PERSIST_ON) {
+  console.log('[chat] simpan riwayat ke ' + DATA_FILE + ' (mode: ' + PERSIST_MODE + ')');
+  if (PERSIST_MODE.startsWith('ephemeral')) {
+    console.warn('[chat] PERINGATAN: riwayat chat akan HILANG saat redeploy. ' +
+      'Pasang volume Northflank di mount path /data lalu set env DATA_DIR=/data.');
+  }
+}
 const SAVE_DEBOUNCE_MS = Math.max(0, +process.env.CHAT_SAVE_DEBOUNCE_MS || 500);
 let saveTimer = null, saving = null, saveAgain = false;
 function pesanSah(m, now) {
@@ -200,9 +276,29 @@ function pesanSah(m, now) {
   if (!Number.isFinite(at) || at <= now - RETENTION_MS || at > now + 60000) return null;
   const name = String(m.name || '').slice(0, 20);
   const text = saring(String(m.text || '').slice(0, MAX_TEXT));
-  if (!name || !text || text === '[tautan disaring]') return null;
+  const st = STICKERS.has(String(m.st || '')) ? String(m.st) : undefined;
+  if (!name || (!text && !st) || text === '[tautan disaring]') return null;
   const lv = /^[A-Za-z0-9+ -]{0,8}$/.test(String(m.lv || '')) ? String(m.lv || '') : '';
-  const out = { seq: mseq, id: String(m.id), name, lv, text, at };
+  const out = { seq: mseq, id: String(m.id), name, lv, text, at, ...(st ? { st } : {}) };
+  if (Array.isArray(m.mn)) {
+    const mn = [], seenMn = new Set();
+    for (const x of m.mn.slice(0, MAX_MENTION)) {
+      if (!x || typeof x !== 'object' || !ID_OK.test(String(x.id || '')) || seenMn.has(String(x.id))) continue;
+      const mnName = String(x.name || '').replace(/[\u0000-\u001f<>]/g, '').slice(0, 20);
+      if (!mnName) continue;
+      seenMn.add(String(x.id));
+      mn.push({ id: String(x.id), name: mnName });
+    }
+    if (mn.length) out.mn = mn;
+  }
+  if (m.rx && typeof m.rx === 'object' && !Array.isArray(m.rx)) {
+    const rx = {};
+    for (const uid of Object.keys(m.rx).slice(0, 200)) {
+      if (ID_OK.test(uid) && REACTIONS.has(m.rx[uid])) rx[uid] = m.rx[uid];
+    }
+    if (Object.keys(rx).length) out.rx = rx;
+  }
+  if (Number.isFinite(+m.rxAt) && +m.rxAt <= now + 60000) out.rxAt = +m.rxAt;
   if (m.q && typeof m.q === 'object') {
     const qn = namaTanpaSimbol(m.q.name), qt = saring(String(m.q.text || '').slice(0, MAX_QUOTE));
     if (qn && qt && qt !== '[tautan disaring]') {
@@ -221,8 +317,12 @@ function pesanSah(m, now) {
 }
 function loadChat() {
   if (!PERSIST_ON) return;
-  let raw;
-  try { raw = fs.readFileSync(DATA_FILE, 'utf8'); } catch (e) { return; } // belum ada file = mulai bersih
+  let raw, dariBenih = false;
+  try { raw = fs.readFileSync(DATA_FILE, 'utf8'); } catch (e) {
+    const lama = pathMod.join(__dirname, 'chat-data.json');
+    if (lama === DATA_FILE) return; // belum ada file = mulai bersih
+    try { raw = fs.readFileSync(lama, 'utf8'); dariBenih = true; } catch (_) { return; }
+  }
   try {
     const j = JSON.parse(raw), now = Date.now();
     const sah = new Map();
@@ -237,7 +337,8 @@ function loadChat() {
     if (ann === '[tautan disaring]') ann = '';
     annAt = Number.isFinite(+j.annAt) ? +j.annAt : 0;
     console.log('[chat] riwayat dimuat: ' + msgs.length + ' pesan, seq ' + seq + ', pengumuman ' + (ann ? 'ada' : 'kosong') + ' (' + DATA_FILE + ')');
-    if (Array.isArray(j.msgs) && j.msgs.length !== msgs.length) saveSoon(); // bersihkan file dari yang kedaluwarsa/rusak
+    if (dariBenih) { console.log('[chat] riwayat lama dipindah ke ' + DATA_FILE); saveSoon(); }
+    else if (Array.isArray(j.msgs) && j.msgs.length !== msgs.length) saveSoon(); // bersihkan file dari yang kedaluwarsa/rusak
   } catch (e) {
     console.error('[chat] file riwayat rusak, mulai bersih: ' + e.message);
   }
@@ -249,9 +350,12 @@ function doSave() {
   const tmp = DATA_FILE + '.tmp-' + process.pid;
   saving = (async () => {
     try {
-      await fs.promises.mkdir(require('path').dirname(DATA_FILE), { recursive: true });
-      await fs.promises.writeFile(tmp, data);
+      const dir = pathMod.dirname(DATA_FILE);
+      await fs.promises.mkdir(dir, { recursive: true });
+      const fh = await fs.promises.open(tmp, 'w');
+      try { await fh.writeFile(data); await fh.sync(); } finally { await fh.close(); }
       await fs.promises.rename(tmp, DATA_FILE); // atomik di filesystem yang sama
+      try { const dh = await fs.promises.open(dir, 'r'); try { await dh.sync(); } finally { await dh.close(); } } catch (_) {}
     } catch (e) {
       console.error('[chat] gagal simpan riwayat ke ' + DATA_FILE + ': ' + e.message);
       try { await fs.promises.unlink(tmp); } catch (_) {}
@@ -288,7 +392,17 @@ function state(after) {
   // 24 jam tetap utuh di server. Polling lanjutan dibatasi per balasan;
   // klien mengejar sisanya di polling berikutnya karena seq tertinggi dikirim.
   const sisa = a > 0 ? msgs.filter(m => m.seq > a) : null;
-  const out = sisa ? sisa.slice(0, SEND_PAGE) : msgs.slice(-SEND_LAST);
+  let out = sisa ? sisa.slice(0, SEND_PAGE) : msgs.slice(-SEND_LAST);
+  if (a > 0) {
+    // reaksi berubah di pesan lama (seq <= after) ikut dikirim supaya
+    // klien lain melihatnya di polling berikutnya, bukan menunggu
+    // sinkron penuh. Dibatasi 20 pesan bereaksi 10 menit terakhir.
+    const rxBaru = msgs.filter(m => m.seq <= a && m.rxAt && m.rxAt > Date.now() - 600000).slice(-20);
+    if (rxBaru.length) {
+      const ada = new Set(out.map(m => m.seq));
+      out = out.concat(rxBaru.filter(m => !ada.has(m.seq))).sort((x, y) => x.seq - y.seq);
+    }
+  }
   const seqKirim = sisa && sisa.length > out.length && out.length ? out[out.length - 1].seq : seq;
   return { ok: true, seq: seqKirim, online: onlineList(), msgs: out, ann };
 }
@@ -390,15 +504,35 @@ function chatHandler(req, res, owner) {
       return send(200, state(j.after));
     }
 
+    if (act === 'react') {
+      // reaksi emoji .304: satu per orang per pesan; emoji sama = batal,
+      // emoji lain = ganti. Hanya emoji daftar putih, pesan harus ada.
+      const emoji = String(j.emoji || '');
+      if (!REACTIONS.has(emoji)) return send(400, { error: 'Reaksi tidak dikenal.' });
+      const target = msgs.find(m => m.seq === +j.target);
+      if (!target) return send(200, state(j.after)); // pesan sudah hilang
+      if (!rateOk('rx:' + id, now, 300, 60)) return send(429, { error: 'Pelan-pelan ya, jangan kirim terlalu cepat.' });
+      if (!target.rx || typeof target.rx !== 'object') target.rx = {};
+      if (target.rx[id] === emoji) delete target.rx[id];
+      else target.rx[id] = emoji;
+      if (!Object.keys(target.rx).length) delete target.rx;
+      target.rxAt = now;
+      saveSoon();
+      return send(200, state(j.after));
+    }
+
     if (act === 'send') {
       const text = saring(String(j.text || '').slice(0, MAX_TEXT));
-      if (!text || text === '[tautan disaring]') return send(400, { error: 'Pesan kosong atau hanya berisi tautan.' });
+      const st = STICKERS.has(String(j.st || '')) ? String(j.st) : undefined;
+      if ((!text && !st) || text === '[tautan disaring]') return send(400, { error: 'Pesan kosong atau hanya berisi tautan.' });
       // jeda per pengguna; batas per IP lebih longgar (Wi-Fi bersama tidak ikut terkunci)
       if (!rateOk('id:' + id, now, SEND_GAP_MS, SEND_PER_MIN) || !rateOk('ip:' + ip, now, 0, SEND_PER_MIN * 3)) {
         return send(429, { error: 'Pelan-pelan ya, jangan kirim terlalu cepat.' });
       }
       const q = kutipan(j.q);
-      msgs.push({ seq: ++seq, id, name, lv, text, at: now, ...(q ? { q } : {}), ...(bd ? { bd } : {}) });
+      const mn = mentionBersih(j.mn, text, id);
+      msgs.push({ seq: ++seq, id, name, lv, text, at: now, ...(q ? { q } : {}), ...(bd ? { bd } : {}),
+        ...(st ? { st } : {}), ...(mn.length ? { mn } : {}) });
       while (msgs.length > MAX_MSGS) msgs.shift();
       saveSoon();
     } else if (act !== 'ping') {
@@ -433,4 +567,4 @@ function ownerHandler(req, res, owner) {
   return send(403, { error: 'Kode pemilik salah.' });
 }
 
-module.exports = { chatHandler, ownerHandler, flushChat, _test: { dataFile: DATA_FILE, flush: flushChat, saring, namaBersih, namaTanpaSimbol, adaSimbol, badgeFor, kutipan, locBersih, presence, msgs, banned, prune, pruneMsgs, state, RETENTION_MS, SEND_LAST, MAX_ANN, getAnn: () => ann, setScores(scores) { bangunRank(scores || {}); scoresAt = Date.now(); }, disableScoresFetch() { scoresFetchOn = false; }, reset() { presence.clear(); msgs.length = 0; banned.clear(); sendLog.clear(); ownerTry.clear(); seq = 0; ann = ''; annAt = 0; rankMap = null; scoresAt = 0; if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; } } } };
+module.exports = { chatHandler, ownerHandler, flushChat, _test: { dataFile: DATA_FILE, persistMode: PERSIST_MODE, flush: flushChat, saring, namaBersih, namaTanpaSimbol, adaSimbol, badgeFor, kutipan, locBersih, mentionBersih, REACTIONS, STICKERS, MAX_MENTION, presence, msgs, banned, prune, pruneMsgs, state, RETENTION_MS, SEND_LAST, MAX_ANN, getAnn: () => ann, setScores(scores) { bangunRank(scores || {}); scoresAt = Date.now(); }, disableScoresFetch() { scoresFetchOn = false; }, reset() { presence.clear(); msgs.length = 0; banned.clear(); sendLog.clear(); ownerTry.clear(); seq = 0; ann = ''; annAt = 0; rankMap = null; scoresAt = 0; if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; } } } };
