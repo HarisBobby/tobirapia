@@ -9,6 +9,10 @@
 // pernah ditulis/dicatat (dibersihkan lewat scrub() seperti token).
 // Fallback ke aiAsk server
 // (Groq/Gemini) HANYA bila env TELEGRAM_AI_FALLBACK=1 — bawaan mati.
+// Perintah /gambar <deskripsi> (alias /img): gambar dibuat AI Horde image
+// API (aihorde.net/api/v2) dengan kunci yang sama, antre dipolling sampai
+// selesai (maks 5 menit), lalu foto dikirim ke chat. Horde sendiri yang
+// menyaring prompt ilegal (replacement_filter tetap hidup).
 'use strict';
 
 const PERSONA = process.env.TELEGRAM_PERSONA ||
@@ -26,6 +30,12 @@ const MODEL_CACHE_MS = 5 * 60 * 1000;
 // Model pilihan manual (pisah koma) bila Haris mau menetapkan sendiri, mis.
 // TELEGRAM_HORDE_MODELS=model-a,model-b — kosong = pilih otomatis dari /models.
 const HORDE_MODELS_ENV = (process.env.TELEGRAM_HORDE_MODELS || '').split(',').map(s => s.trim()).filter(Boolean).slice(0, 5);
+const HORDE_IMAGE_BASE = (process.env.TELEGRAM_HORDE_IMAGE_BASE || 'https://aihorde.net/api/v2').replace(/\/$/, '');
+const IMAGE_TIMEOUT_MS = +process.env.TELEGRAM_IMAGE_TIMEOUT_MS || 300000; // antre gambar maks 5 menit
+const IMAGE_POLL_MS = 5000;
+// Model gambar umum yang diutamakan bila sedang online (cepat + prompt bebas).
+const IMAGE_MODEL_PREF = ['Deliberate', 'stable_diffusion', 'Anything Diffusion', 'AlbedoBase XL (SDXL)', 'Flux.1-Schnell fp8 (Compact)'];
+const IMAGE_CMD = /^\/(gambar|img)(?:@\w+)?(?:\s+([\s\S]+))?$/i;
 
 function createTelegramBot(opts) {
   const token = opts.token || '';
@@ -38,12 +48,17 @@ function createTelegramBot(opts) {
   const hordeKey = opts.hordeKey || HORDE_KEY;
   const hordeModels = opts.hordeModels || HORDE_MODELS_ENV;
   const hordeTimeoutMs = opts.hordeTimeoutMs || HORDE_TIMEOUT_MS;
+  const imageBase = (opts.imageBase || HORDE_IMAGE_BASE).replace(/\/$/, '');
+  const imageTimeoutMs = opts.imageTimeoutMs || IMAGE_TIMEOUT_MS;
+  const imagePollMs = opts.imagePollMs != null ? opts.imagePollMs : IMAGE_POLL_MS;
   const thinkingMs = opts.thinkingMs != null ? opts.thinkingMs : THINKING_MS;
   const log = opts.log || console.log;
   const histories = new Map();                    // chat_id -> [{role, content}]
   let offset = 0, running = false, timer = null;
   let day = '', usedToday = 0;
   let modelCache = null, modelCacheAt = 0;
+  let imgModelCache = null, imgModelCacheAt = 0;
+  const imgBusy = new Set();                      // chat yang gambarnya sedang dibuat
 
   // Buang token + kunci Horde pribadi dari teks apa pun sebelum masuk
   // log/pesan (URL API Telegram mengandung token; error Horde bisa
@@ -72,6 +87,118 @@ function createTelegramBot(opts) {
     for (let i = 0; i < s.length; i += 4000) {    // batas Telegram 4096 karakter/pesan
       await tg('sendMessage', { chat_id: chatId, text: s.slice(i, i + 4000) });
     }
+  }
+
+  // Kirim foto: URL hasil Horde (r2) cukup diteruskan ke Telegram;
+  // base64 diunggah sebagai multipart.
+  async function sendPhoto(chatId, img, caption) {
+    if (/^https?:\/\//.test(img)) {
+      return tg('sendPhoto', { chat_id: chatId, photo: img, caption: caption.slice(0, 1024) });
+    }
+    const form = new FormData();
+    form.append('chat_id', String(chatId));
+    form.append('caption', caption.slice(0, 1024));
+    form.append('photo', new Blob([Buffer.from(img, 'base64')], { type: 'image/webp' }), 'gambar.webp');
+    const r = await fetchImpl(apiBase + '/bot' + token + '/sendPhoto', {
+      method: 'POST', body: form, signal: AbortSignal.timeout(60000)
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!j.ok) throw new Error('Telegram sendPhoto: ' + scrub(j.description || ('HTTP ' + r.status)));
+    return j.result;
+  }
+
+  function hordeImgHeaders() {
+    return {
+      'Content-Type': 'application/json',
+      'apikey': hordeKey,
+      'Client-Agent': 'NihongoNoTobira-TelegramBot:1.0:unknown',
+      'X-Title': 'NihongoNoTobira-TelegramBot'
+    };
+  }
+
+  // Pilih satu model gambar yang sedang online: utamakan model umum yang
+  // cepat, selain itu pekerja terbanyak + antrean tersedikit.
+  async function pickImageModel() {
+    if (imgModelCache && Date.now() - imgModelCacheAt < MODEL_CACHE_MS) return imgModelCache;
+    const r = await fetchImpl(imageBase + '/status/models?type=image', {
+      headers: hordeImgHeaders(), signal: AbortSignal.timeout(30000)
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || !Array.isArray(j)) throw new Error('AI Horde status/models: HTTP ' + r.status);
+    const online = j.filter(m => m && m.name && m.count > 0);
+    if (!online.length) throw new Error('AI Horde: tidak ada model gambar online');
+    let pick = null;
+    for (const name of IMAGE_MODEL_PREF) {
+      pick = online.find(m => m.name === name);
+      if (pick) break;
+    }
+    if (!pick) {
+      online.sort((a, b) => (b.count - a.count) || ((a.queued || 0) - (b.queued || 0)));
+      pick = online[0];
+    }
+    imgModelCache = pick.name; imgModelCacheAt = Date.now();
+    return pick.name;
+  }
+
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+  // Buat satu gambar lewat AI Horde: kirim permintaan async, polling status
+  // antrean sampai selesai/timeout, lalu kirim fotonya ke chat.
+  async function makeImage(chatId, prompt) {
+    if (imgBusy.has(chatId)) {
+      return send(chatId, 'Gambar sebelumnya masih dibuat, tunggu sebentar ya.');
+    }
+    imgBusy.add(chatId);
+    try {
+      const today = new Date().toISOString().slice(0, 10);
+      if (day !== today) { day = today; usedToday = 0; }
+      if (usedToday >= DAILY_CAP) return await send(chatId, 'Batas pesan AI hari ini tercapai, coba lagi besok ya.');
+      await send(chatId, 'Lagi dibuat gambarnya… antre AI Horde bisa beberapa menit ya.');
+      tg('sendChatAction', { chat_id: chatId, action: 'upload_photo' }).catch(() => {});
+      const model = await pickImageModel();
+      const r = await fetchImpl(imageBase + '/generate/async', {
+        method: 'POST',
+        headers: hordeImgHeaders(),
+        body: JSON.stringify({
+          prompt: prompt.slice(0, 1000),
+          params: { width: 512, height: 512, steps: 25, cfg_scale: 7, n: 1 },
+          models: [model],
+          nsfw: true, censor_nsfw: false,   // longgar untuk dewasa; Horde tetap menyaring yang ilegal
+          replacement_filter: true,
+          r2: true, shared: false
+        }),
+        signal: AbortSignal.timeout(30000)
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || !j.id) {
+        imgModelCache = null;
+        throw new Error('AI Horde generate: ' + scrub(j.message || ('HTTP ' + r.status)));
+      }
+      const deadline = Date.now() + imageTimeoutMs;
+      for (;;) {
+        if (Date.now() > deadline) {
+          throw new Error('AI Horde gambar timeout sesudah ' + Math.round(imageTimeoutMs / 1000) + ' detik (antrean penuh)');
+        }
+        await sleep(imagePollMs);
+        tg('sendChatAction', { chat_id: chatId, action: 'upload_photo' }).catch(() => {});
+        const cr = await fetchImpl(imageBase + '/generate/check/' + encodeURIComponent(j.id), {
+          headers: hordeImgHeaders(), signal: AbortSignal.timeout(30000)
+        });
+        const cj = await cr.json().catch(() => ({}));
+        if (!cr.ok) throw new Error('AI Horde check: ' + scrub(cj.message || ('HTTP ' + cr.status)));
+        if (cj.faulted) throw new Error('AI Horde: pembuatan gambar gagal di pekerja');
+        if (!cj.finished) continue;
+        const sr = await fetchImpl(imageBase + '/generate/status/' + encodeURIComponent(j.id), {
+          headers: hordeImgHeaders(), signal: AbortSignal.timeout(30000)
+        });
+        const sj = await sr.json().catch(() => ({}));
+        const gen = sj.generations && sj.generations[0];
+        if (!sr.ok || !gen || !gen.img) throw new Error('AI Horde status: hasil gambar kosong');
+        if (gen.censored) return await send(chatId, 'Maaf, gambarnya disensor AI Horde. Coba deskripsi lain ya.');
+        usedToday++;
+        return await sendPhoto(chatId, gen.img, '🎨 ' + prompt.slice(0, 200));
+      }
+    } finally { imgBusy.delete(chatId); }
   }
 
   // Pilih sampai 5 model chat yang sedang online di AI Horde.
@@ -181,8 +308,20 @@ function createTelegramBot(opts) {
     const text = msg.text;
     if (!chatId || !text) return;
     const t = text.trim();
-    if (t === '/start') return send(chatId, 'Halo! Aku AI-nya Haris. Tanya apa aja.');
-    if (t === '/reset') { histories.delete(chatId); return send(chatId, 'Memori chat direset.'); }
+    if (/^\/(start|help)(?:@\w+)?$/i.test(t)) {
+      return send(chatId, 'Halo! Aku AI-nya Haris. Tanya apa aja.\n' +
+        '🎨 Bikin gambar: /gambar <deskripsi> (alias /img), mis. /gambar kucing oren pakai topi di pantai\n' +
+        '🧹 /reset buat hapus memori chat.');
+    }
+    if (/^\/reset(?:@\w+)?$/i.test(t)) { histories.delete(chatId); return send(chatId, 'Memori chat direset.'); }
+    const img = t.match(IMAGE_CMD);
+    if (img) {
+      const prompt = (img[2] || '').trim();
+      if (!prompt) return send(chatId, 'Kasih deskripsinya ya, mis. /gambar kucing oren pakai topi di pantai');
+      try { await makeImage(chatId, prompt); }
+      catch (e) { await send(chatId, 'Maaf, gambarnya gagal dibuat — antre AI Horde lagi penuh. Coba lagi sebentar lagi ya.').catch(() => {}); log('[telegram] ' + scrub(e.message)); }
+      return;
+    }
     try { await send(chatId, await askAi(chatId, text)); }
     catch (e) { await send(chatId, 'Maaf, AI lagi bermasalah. Coba lagi sebentar lagi ya.').catch(() => {}); log('[telegram] ' + scrub(e.message)); }
   }
@@ -191,7 +330,10 @@ function createTelegramBot(opts) {
     const updates = await tg('getUpdates', { offset, timeout: 30 });
     for (const u of updates || []) {
       offset = u.update_id + 1;
-      await handleUpdate(u);
+      const txt = u.message && u.message.text;
+      // Gambar bisa antre menit-menitan: jangan blokir pesan lain.
+      if (txt && IMAGE_CMD.test(txt.trim())) handleUpdate(u).catch(e => log('[telegram] ' + scrub(e.message)));
+      else await handleUpdate(u);
     }
     return (updates || []).length;
   }
