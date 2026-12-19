@@ -1,7 +1,7 @@
 // Server Utopia: pemain online, chat, emote, dan duel. Tanpa paket tambahan.
 // Jalankan: node server.js   lalu buka http://localhost:8080
 // soal.json: pilihan PERTAMA di "o" adalah jawaban benar (diacak otomatis).
-const http = require('http'), fs = require('fs'), path = require('path'), crypto = require('crypto'), bersih = require('./filter'), { subtitleHandler } = require('./subtitle'), { chatHandler, ownerHandler, flushChat } = require('./chat') // .288: riwayat chat persisten (chat.js);
+const http = require('http'), fs = require('fs'), path = require('path'), crypto = require('crypto'), bersih = require('./filter'), { subtitleHandler } = require('./subtitle'), { chatHandler, ownerHandler, flushChat } = require('./chat'), { startTelegram } = require('./telegram') // .288: riwayat chat persisten (chat.js);
 const PORT = process.env.PORT || 8080, MAX = 30, ROUNDS = 5;
 const TIME = +process.env.ROUND_MS || 10000, PAUSE = +process.env.PAUSE_MS || 2000;
 const SOAL = JSON.parse(fs.readFileSync(path.join(__dirname, 'soal.json'), 'utf8'));
@@ -428,3 +428,5 @@ for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => {
   flushChat().then(() => process.exit(0), () => process.exit(0));
 });
 server.listen(PORT, () => console.log('Utopia jalan di http://localhost:' + PORT));
+// Bot Telegram AI Haris: token dari env TELEGRAM_BOT_TOKEN, AI Groq/Gemini yang sudah ada.
+startTelegram(aiAsk, n => !!AI_PROVIDERS[n].key);
