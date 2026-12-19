@@ -2,8 +2,12 @@
 // Token hanya dari env TELEGRAM_BOT_TOKEN (dipasang Haris sendiri di Northflank).
 // JANGAN pernah menulis/mencatat nilai token: URL API Telegram mengandung token,
 // jadi URL tidak boleh masuk log/pesan error (semua error dibersihkan lewat scrub()).
-// AI utama: AI Horde gratis (OpenAI-compatible, kunci anonim 0000000000),
-// supaya kuota Groq/Gemini Haris tidak terpakai. Fallback ke aiAsk server
+// AI utama: AI Horde gratis (OpenAI-compatible), supaya kuota Groq/Gemini
+// Haris tidak terpakai. Kunci akun Horde pribadi dari env HORDE_API_KEY
+// (dipasang Haris sendiri di Northflank) bikin antre lebih cepat daripada
+// anonim; tanpa env itu dipakai kunci anonim 0000000000. Nilai kunci tidak
+// pernah ditulis/dicatat (dibersihkan lewat scrub() seperti token).
+// Fallback ke aiAsk server
 // (Groq/Gemini) HANYA bila env TELEGRAM_AI_FALLBACK=1 — bawaan mati.
 'use strict';
 
@@ -13,7 +17,9 @@ const MAX_MEMORY = 10;   // pesan terakhir yang diingat per chat (sama seperti b
 const MAX_CHATS = 500;   // batas memori riwayat supaya tidak membengkak
 const DAILY_CAP = +process.env.TELEGRAM_DAILY_CAP || 500; // batas pesan AI per hari
 const HORDE_BASE = (process.env.TELEGRAM_HORDE_BASE || 'https://oai.aihorde.net/v1').replace(/\/$/, '');
-const HORDE_KEY = process.env.TELEGRAM_HORDE_KEY || '0000000000'; // kunci anonim AI Horde
+const HORDE_ANON_KEY = '0000000000'; // kunci anonim AI Horde
+// Kunci pribadi Horde (env HORDE_API_KEY; TELEGRAM_HORDE_KEY nama lama tetap dibaca).
+const HORDE_KEY = process.env.HORDE_API_KEY || process.env.TELEGRAM_HORDE_KEY || HORDE_ANON_KEY;
 const HORDE_TIMEOUT_MS = +process.env.TELEGRAM_HORDE_TIMEOUT_MS || 180000; // Horde antre, beri waktu panjang
 const THINKING_MS = 15000; // sesudah ini kirim pesan "lagi mikir" sekali
 const MODEL_CACHE_MS = 5 * 60 * 1000;
@@ -39,8 +45,15 @@ function createTelegramBot(opts) {
   let day = '', usedToday = 0;
   let modelCache = null, modelCacheAt = 0;
 
-  // Buang token dari teks apa pun sebelum masuk log/pesan (URL API mengandung token).
-  const scrub = s => token ? String(s).split(token).join('***') : String(s);
+  // Buang token + kunci Horde pribadi dari teks apa pun sebelum masuk
+  // log/pesan (URL API Telegram mengandung token; error Horde bisa
+  // menggemakan header Authorization). Kunci anonim bukan rahasia.
+  const scrub = s => {
+    let out = String(s);
+    if (token) out = out.split(token).join('***');
+    if (hordeKey && hordeKey !== HORDE_ANON_KEY) out = out.split(hordeKey).join('***');
+    return out;
+  };
 
   async function tg(method, body) {
     const r = await fetchImpl(apiBase + '/bot' + token + '/' + method, {
@@ -186,7 +199,8 @@ function createTelegramBot(opts) {
   function start() {
     if (running || !token) return false;
     running = true;
-    log('[telegram] Bot Telegram aktif (long polling, AI Horde).');
+    log('[telegram] Bot Telegram aktif (long polling, AI Horde ' +
+      (hordeKey && hordeKey !== HORDE_ANON_KEY ? 'kunci pribadi' : 'anonim') + ').');
     const loop = async () => {
       if (!running) return;
       try { await pollOnce(); timer = setTimeout(loop, 200); }
