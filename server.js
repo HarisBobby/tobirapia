@@ -1,7 +1,7 @@
 // Server Utopia: pemain online, chat, emote, dan duel. Tanpa paket tambahan.
 // Jalankan: node server.js   lalu buka http://localhost:8080
 // soal.json: pilihan PERTAMA di "o" adalah jawaban benar (diacak otomatis).
-const http = require('http'), fs = require('fs'), path = require('path'), crypto = require('crypto'), bersih = require('./filter'), { subtitleHandler } = require('./subtitle'), { chatHandler, ownerHandler } = require('./chat');
+const http = require('http'), fs = require('fs'), path = require('path'), crypto = require('crypto'), bersih = require('./filter'), { subtitleHandler } = require('./subtitle'), { chatHandler, ownerHandler, flushChat } = require('./chat') // .288: riwayat chat persisten (chat.js);
 const PORT = process.env.PORT || 8080, MAX = 30, ROUNDS = 5;
 const TIME = +process.env.ROUND_MS || 10000, PAUSE = +process.env.PAUSE_MS || 2000;
 const SOAL = JSON.parse(fs.readFileSync(path.join(__dirname, 'soal.json'), 'utf8'));
@@ -10,7 +10,7 @@ const OWNER = process.env.OWNER_CODE || crypto.randomBytes(16).toString('hex'); 
 const DEKOR = ['🐟', '🎐', '🏮', '🪴', '📚', '🐱', '🎍', '🍵', '🎏', '🪭', '🌸']; // dekorasi rumah yang sah
 const AFK = +process.env.AFK_MS || 5 * 60000, SESSION = +process.env.SESSION_MS || 60 * 60000, COOL = +process.env.COOLDOWN_MS || 5 * 60000;
 /* ---- peringkat duel mingguan: disimpan di board.json, reset tiap minggu ISO ---- */
-const BOARD_FILE = process.env.BOARD_FILE || path.join(__dirname, 'board.json');
+const BOARD_FILE = process.env.BOARD_FILE || (process.env.DATA_DIR ? path.join(process.env.DATA_DIR, 'board.json') : path.join(__dirname, 'board.json')); // .288: ikut DATA_DIR (volume) bila dipasang
 let board = { week: '', p: {}, pair: {}, last: [] };
 try { board = Object.assign(board, JSON.parse(fs.readFileSync(BOARD_FILE, 'utf8'))); } catch (e) {}
 const weekKey = () => { const d = new Date(), t = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate())); t.setUTCDate(t.getUTCDate() + 4 - (t.getUTCDay() || 7)); const y = t.getUTCFullYear(); return y + '-W' + String(Math.ceil(((t - Date.UTC(y, 0, 1)) / 864e5 + 1) / 7)).padStart(2, '0'); };
@@ -410,4 +410,11 @@ function ghost() {
 const dayAt = () => { const x = Date.now() - EPOCH; return [Math.floor(x / DAYMS), (x % DAYMS) / DAYMS]; };
 let ghostDay = (([n, f]) => f >= 0.75 ? n : -1)(dayAt()); // jika server menyala setelah tengah malam, lewati hari ini
 if (!GHOST_OFF) setInterval(() => { const [n, f] = dayAt(); if (f >= 0.75 && n % GHOST_DAYS === 0 && n !== ghostDay) { ghostDay = n; ghost(); } }, 1000);
+// .288: simpan riwayat chat sebelum mati (restart/redeploy Northflank = SIGTERM)
+let closing = false;
+for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => {
+  if (closing) return; closing = true;
+  const paksa = setTimeout(() => process.exit(0), 3000); paksa.unref();
+  flushChat().then(() => process.exit(0), () => process.exit(0));
+});
 server.listen(PORT, () => console.log('Utopia jalan di http://localhost:' + PORT));

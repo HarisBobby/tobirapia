@@ -2,7 +2,11 @@
 // BUILD .286: balas mengutip (q), badge resmi (bd: crown pemilik terverifikasi
 // server, Top 100 + streak dari papan peringkat Firebase), nama non-pemilik
 // tanpa simbol/emoji, pengumuman panel yang hanya pemilik bisa ubah (act
-// 'announce', di memori saja — restart server = pengumuman kosong lagi).
+// 'announce'; sejak .288 persisten, lihat di bawah).
+// BUILD .288: riwayat pesan 24 jam + pengumuman pemilik + seq persisten ke
+// file JSON (CHAT_DATA_FILE / DATA_DIR/chat.json / chat-data.json lokal),
+// tulis atomik tmp+rename + debounce, dimuat saat start, pesan >24 jam
+// dibuang saat muat/berkala/permintaan. Presence .287 tidak berubah.
 // Lanjutan .287 (18 Des 2026 malam, DITAHAN — upload bareng app .287):
 // presence lokasi pintu: klien mengirim kode loc (mis. 'N3:kosakata',
 // 'UTOPIA', 'LAUNCHER'); server HANYA menerima kode dari daftar putih di
@@ -27,6 +31,7 @@
 //   if (req.url.split('?')[0] === '/chat') return chatHandler(req, res, OWNER);
 'use strict';
 const crypto = require('crypto');
+const fs = require('fs');
 const bersih = require('./filter');
 
 const ONLINE_MS = 3 * 60 * 1000;      // online = heartbeat < 3 menit
@@ -152,13 +157,125 @@ function pruneMsgs(now) {
   let i = 0;
   while (i < msgs.length && msgs[i].at <= batas) i++;
   if (i) msgs.splice(0, i);
-  while (msgs.length > MAX_MSGS) msgs.shift();
+  let buang = i;
+  while (msgs.length > MAX_MSGS) { msgs.shift(); buang++; }
+  return buang;
 }
 function prune(now) {
   for (const [id, p] of presence) if (now - p.at > ONLINE_MS) presence.delete(id);
   for (const [k, until] of banned) if (until <= now) banned.delete(k);
-  pruneMsgs(now);
+  return pruneMsgs(now);
 }
+
+// ---- Persistensi riwayat + pengumuman (BUILD .288) ----
+// Riwayat pesan (24 jam), pengumuman pemilik, dan seq terakhir disimpan ke
+// file JSON supaya restart server tidak menghapusnya. Lokasi file:
+//   CHAT_DATA_FILE (path file penuh) > DATA_DIR/chat.json > chat-data.json
+//   di samping file ini. CHAT_PERSIST=0 mematikan persistensi (memori saja,
+//   perilaku lama). Tulis atomik (file tmp + rename) dengan debounce
+//   CHAT_SAVE_DEBOUNCE_MS (default 500) supaya kiriman beruntun tidak
+//   menulis file tiap pesan; flushChat() memaksa tulis sekarang (dipakai
+//   server saat SIGTERM/SIGINT). Gagal tulis (mis. filesystem read-only)
+//   hanya dicatat di log — chat tetap jalan dari memori.
+// CATATAN HOSTING: di Northflank filesystem container umumnya ephemeral;
+// file ini hanya awet melewati restart/redeploy bila DATA_DIR menunjuk
+// volume persisten yang terpasang. Tanpa volume, persistensi ini tetap
+// menolong restart proses di container yang sama, tapi tidak redeploy.
+// Pengumuman TIDAK kedaluwarsa 24 jam (tetap sampai pemilik mengubah/
+// mengosongkannya); yang dibuang >24 jam hanya pesan, saat muat, berkala,
+// dan di tiap permintaan (prune lama). Ban/presence tetap di memori saja.
+const PERSIST_ON = process.env.CHAT_PERSIST !== '0';
+const DATA_FILE = process.env.CHAT_DATA_FILE
+  || (process.env.DATA_DIR ? require('path').join(process.env.DATA_DIR, 'chat.json')
+      : require('path').join(__dirname, 'chat-data.json'));
+const SAVE_DEBOUNCE_MS = Math.max(0, +process.env.CHAT_SAVE_DEBOUNCE_MS || 500);
+let saveTimer = null, saving = null, saveAgain = false;
+function pesanSah(m, now) {
+  // File data tidak dipercaya buta: tiap pesan divalidasi + disaring ulang
+  // dengan aturan yang sama seperti pesan masuk, yang rusak/kedaluwarsa
+  // dibuang. at di masa depan jauh dibuang supaya tidak jadi pesan abadi.
+  if (!m || typeof m !== 'object') return null;
+  const mseq = Math.floor(+m.seq) || 0, at = +m.at;
+  if (mseq <= 0 || !ID_OK.test(String(m.id || ''))) return null;
+  if (!Number.isFinite(at) || at <= now - RETENTION_MS || at > now + 60000) return null;
+  const name = String(m.name || '').slice(0, 20);
+  const text = saring(String(m.text || '').slice(0, MAX_TEXT));
+  if (!name || !text || text === '[tautan disaring]') return null;
+  const lv = /^[A-Za-z0-9+ -]{0,8}$/.test(String(m.lv || '')) ? String(m.lv || '') : '';
+  const out = { seq: mseq, id: String(m.id), name, lv, text, at };
+  if (m.q && typeof m.q === 'object') {
+    const qn = namaTanpaSimbol(m.q.name), qt = saring(String(m.q.text || '').slice(0, MAX_QUOTE));
+    if (qn && qt && qt !== '[tautan disaring]') {
+      out.q = { seq: Math.floor(+m.q.seq) || 0, ...(ID_OK.test(String(m.q.id || '')) ? { id: String(m.q.id) } : {}), name: qn, text: qt };
+    }
+  }
+  if (m.bd && typeof m.bd === 'object') {
+    const bd = {};
+    if (m.bd.own) bd.own = 1;
+    const top = Math.floor(+m.bd.top) || 0, st = Math.floor(+m.bd.st) || 0;
+    if (top >= 1 && top <= 100) bd.top = top;
+    if (st >= 2) bd.st = Math.min(3650, st);
+    if (Object.keys(bd).length) out.bd = bd;
+  }
+  return out;
+}
+function loadChat() {
+  if (!PERSIST_ON) return;
+  let raw;
+  try { raw = fs.readFileSync(DATA_FILE, 'utf8'); } catch (e) { return; } // belum ada file = mulai bersih
+  try {
+    const j = JSON.parse(raw), now = Date.now();
+    const sah = new Map();
+    for (const m of (Array.isArray(j.msgs) ? j.msgs : [])) {
+      const v = pesanSah(m, now);
+      if (v) sah.set(v.seq, v);
+    }
+    const urut = [...sah.values()].sort((a, b) => a.seq - b.seq).slice(-MAX_MSGS);
+    msgs.length = 0; msgs.push(...urut);
+    seq = Math.max(Math.floor(+j.seq) || 0, urut.length ? urut[urut.length - 1].seq : 0);
+    ann = typeof j.ann === 'string' ? saring(j.ann.slice(0, MAX_ANN)).slice(0, MAX_ANN).trim() : '';
+    if (ann === '[tautan disaring]') ann = '';
+    annAt = Number.isFinite(+j.annAt) ? +j.annAt : 0;
+    console.log('[chat] riwayat dimuat: ' + msgs.length + ' pesan, seq ' + seq + ', pengumuman ' + (ann ? 'ada' : 'kosong') + ' (' + DATA_FILE + ')');
+    if (Array.isArray(j.msgs) && j.msgs.length !== msgs.length) saveSoon(); // bersihkan file dari yang kedaluwarsa/rusak
+  } catch (e) {
+    console.error('[chat] file riwayat rusak, mulai bersih: ' + e.message);
+  }
+}
+function doSave() {
+  if (!PERSIST_ON) return Promise.resolve();
+  if (saving) { saveAgain = true; return saving; }
+  const data = JSON.stringify({ v: 1, seq, ann, annAt, msgs, savedAt: Date.now() });
+  const tmp = DATA_FILE + '.tmp-' + process.pid;
+  saving = (async () => {
+    try {
+      await fs.promises.mkdir(require('path').dirname(DATA_FILE), { recursive: true });
+      await fs.promises.writeFile(tmp, data);
+      await fs.promises.rename(tmp, DATA_FILE); // atomik di filesystem yang sama
+    } catch (e) {
+      console.error('[chat] gagal simpan riwayat ke ' + DATA_FILE + ': ' + e.message);
+      try { await fs.promises.unlink(tmp); } catch (_) {}
+    } finally {
+      saving = null;
+      if (saveAgain) { saveAgain = false; doSave(); }
+    }
+  })();
+  return saving;
+}
+function saveSoon() {
+  if (!PERSIST_ON || saveTimer) return;
+  saveTimer = setTimeout(() => { saveTimer = null; doSave(); }, SAVE_DEBOUNCE_MS);
+  if (saveTimer.unref) saveTimer.unref();
+}
+async function flushChat() {
+  if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+  await doSave();
+  while (saving) await saving;
+}
+loadChat();
+const pruneTimer = setInterval(() => { if (pruneMsgs(Date.now())) saveSoon(); }, 10 * 60 * 1000);
+if (pruneTimer.unref) pruneTimer.unref();
+
 function onlineList() {
   return [...presence.values()]
     .sort((a, b) => a.name.localeCompare(b.name))
@@ -208,7 +325,7 @@ function chatHandler(req, res, owner) {
     let j;
     try { j = JSON.parse(body || '{}'); } catch (e) { return send(400, { error: 'json' }); }
     const now = Date.now();
-    prune(now);
+    if (prune(now)) saveSoon(); // pesan kedaluwarsa terbuang -> file ikut dibersihkan
     const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '?').split(',')[0].trim();
     const id = String(j.id || '');
     const act = String(j.act || 'ping');
@@ -233,6 +350,7 @@ function chatHandler(req, res, owner) {
         if (p && p.ip) banned.set('ip:' + p.ip, now + BAN_MS);
         presence.delete(target);
         for (let i = msgs.length - 1; i >= 0; i--) if (msgs[i].id === target) msgs.splice(i, 1);
+        saveSoon();
         return send(200, state(j.after));
       }
       // del: pemilik menghapus siapa pun; pengguna hanya pesannya sendiri
@@ -241,6 +359,7 @@ function chatHandler(req, res, owner) {
       if (i < 0) return send(200, state(j.after));
       if (!own && msgs[i].id !== id) return send(403, { error: 'Bukan pesanmu.' });
       msgs.splice(i, 1);
+      saveSoon();
       return send(200, state(j.after));
     }
 
@@ -267,6 +386,7 @@ function chatHandler(req, res, owner) {
       ann = saring(String(j.text || '').slice(0, MAX_ANN)).slice(0, MAX_ANN).trim();
       if (ann === '[tautan disaring]') ann = '';
       annAt = now;
+      saveSoon();
       return send(200, state(j.after));
     }
 
@@ -280,6 +400,7 @@ function chatHandler(req, res, owner) {
       const q = kutipan(j.q);
       msgs.push({ seq: ++seq, id, name, lv, text, at: now, ...(q ? { q } : {}), ...(bd ? { bd } : {}) });
       while (msgs.length > MAX_MSGS) msgs.shift();
+      saveSoon();
     } else if (act !== 'ping') {
       return send(400, { error: 'act' });
     }
@@ -312,4 +433,4 @@ function ownerHandler(req, res, owner) {
   return send(403, { error: 'Kode pemilik salah.' });
 }
 
-module.exports = { chatHandler, ownerHandler, _test: { saring, namaBersih, namaTanpaSimbol, adaSimbol, badgeFor, kutipan, locBersih, presence, msgs, banned, prune, pruneMsgs, state, RETENTION_MS, SEND_LAST, MAX_ANN, getAnn: () => ann, setScores(scores) { bangunRank(scores || {}); scoresAt = Date.now(); }, disableScoresFetch() { scoresFetchOn = false; }, reset() { presence.clear(); msgs.length = 0; banned.clear(); sendLog.clear(); ownerTry.clear(); seq = 0; ann = ''; annAt = 0; rankMap = null; scoresAt = 0; } } };
+module.exports = { chatHandler, ownerHandler, flushChat, _test: { dataFile: DATA_FILE, flush: flushChat, saring, namaBersih, namaTanpaSimbol, adaSimbol, badgeFor, kutipan, locBersih, presence, msgs, banned, prune, pruneMsgs, state, RETENTION_MS, SEND_LAST, MAX_ANN, getAnn: () => ann, setScores(scores) { bangunRank(scores || {}); scoresAt = Date.now(); }, disableScoresFetch() { scoresFetchOn = false; }, reset() { presence.clear(); msgs.length = 0; banned.clear(); sendLog.clear(); ownerTry.clear(); seq = 0; ann = ''; annAt = 0; rankMap = null; scoresAt = 0; if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; } } } };
