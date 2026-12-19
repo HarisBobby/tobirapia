@@ -45,11 +45,21 @@ async function aiAsk(name, messages, maxTokens) {
   const r = await fetch(p.url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + p.key },
-    body: JSON.stringify({ model: p.model, messages, temperature: 0.7, max_tokens: maxTokens })
+    body: JSON.stringify({ model: p.model, messages, temperature: 0.7, max_tokens: maxTokens }),
+    signal: AbortSignal.timeout(90000)
   });
   const j = await r.json().catch(() => ({}));
   const text = j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content;
-  if (!text) throw new Error(name + ': ' + ((j.error && j.error.message) || ('HTTP ' + r.status)));
+  if (!text) {
+    const err = new Error(name + ': ' + ((j.error && j.error.message) || ('HTTP ' + r.status)));
+    // .295: status + petunjuk retry diteruskan supaya pemanggil
+    // (subtitle-plus) bisa cooldown provider yang kena rate limit
+    // alih-alih menghantamnya terus sampai arti kalimat kosong.
+    err.status = r.status;
+    const ra = parseFloat(r.headers.get('retry-after') || '');
+    if (ra > 0) err.retryAfterMs = Math.ceil(ra * 1000);
+    throw err;
+  }
   return text;
 }
 function aiHandler(req, res) {
@@ -124,7 +134,7 @@ function ttsHandler(req, res) {
 const server = http.createServer((req, res) => {
   if (req.url.split('?')[0] === '/ai') return aiHandler(req, res);
   if (req.url.split('?')[0] === '/tts') return ttsHandler(req, res);
-  if (req.url.split('?')[0] === '/subtitle' || req.url.split('?')[0] === '/subtitle-plus') return subtitleHandler(req, res, aiAsk); // subtitle + arti/furigana buat Kaiwa & Shadowing
+  if (req.url.split('?')[0] === '/subtitle' || req.url.split('?')[0] === '/subtitle-plus') return subtitleHandler(req, res, aiAsk, OWNER); // subtitle semua pengguna; arti/furigana AI (subtitle-plus) khusus pemilik
   if (req.url.split('?')[0] === '/chat') return chatHandler(req, res, OWNER);
   if (req.url.split('?')[0] === '/owner-check') return ownerHandler(req, res, OWNER); // gerbang Kantor Staf Tobira
   if (!['/', '/utopia.html'].includes(req.url.split('?')[0])) { res.writeHead(404); return res.end(); }
